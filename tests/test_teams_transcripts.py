@@ -329,6 +329,136 @@ class TestDiscovery:
             make_source().discover_changes(db, None)
 
 
+# ----------------------------------------------- own Recordings folder listing
+class TestOwnRecordingsFolder:
+    """SharePoint Search can lag or go stale for a OneDrive; the folder itself cannot.
+
+    Regression: the 10 Dec "NHS / ORCHA catch-up" transcript sat in the user's own
+    ``Recordings`` folder but was never returned by search, so it was never synced.
+    """
+
+    def _ids(self, src, db):
+        return {c.source_id for c in src.discover_changes(db, None)}
+
+    def test_recording_missing_from_search_index_is_still_found(self, tenant, db):
+        tenant.add(uid(1), "Indexed")
+        tenant.add(uid(2), "Not indexed", searchable=False)
+        assert self._ids(make_source(), db) == {uid(1), uid(2)}
+
+    def test_listing_hit_is_a_complete_change(self, tenant, db):
+        tenant.add(
+            uid(2),
+            "ignored",
+            searchable=False,
+            file_name="NHS  ORCHA catch-up-20261210_105817-Meeting Transcript.mp4",
+        )
+        (change,) = make_source().discover_changes(db, None)
+        assert change.source_id == uid(2)
+        assert change.title == "NHS ORCHA catch-up"  # whitespace collapsed
+        assert change.metadata["meeting_date"] == "2026-12-10"
+        assert change.metadata["start_time"] == "10:58"
+        assert "/_api/v2.1/drives/b!" in change.metadata["item_api"]
+
+    def test_search_hit_wins_over_listing_hit_so_titles_stay_stable(self, tenant, db):
+        tenant.add(
+            uid(1),
+            "Real Title / with slash",
+            file_name="Real Title with slash-20260625_101615-Meeting Transcript.mp4",
+        )
+        (change,) = make_source().discover_changes(db, None)
+        assert change.title == "Real Title / with slash"
+
+    def test_listing_is_paged(self, tenant, db):
+        for n in range(5):
+            tenant.add(
+                uid(n), f"M{n}", searchable=False, modified=datetime(2026, 1, 1 + n, tzinfo=UTC)
+            )
+        tenant.folder_page_override = 2
+        assert self._ids(make_source(), db) == {uid(n) for n in range(5)}
+        assert len(tenant.folder_requests) == 3
+
+    def test_missing_recordings_folder_is_not_an_error(self, tenant, db):
+        tenant.add(uid(1), "Indexed")
+        tenant.folder_status = 404
+        assert self._ids(make_source(), db) == {uid(1)}
+
+    @pytest.mark.parametrize("status", [400, 403, 500])
+    def test_listing_failure_raises_rather_than_returning_a_partial_set(self, tenant, db, status):
+        # A silent partial result would make reconciliation delete mirrored transcripts.
+        tenant.add(uid(1), "Indexed")
+        tenant.folder_status = status
+        src = make_source()
+        with pytest.raises(RuntimeError, match="Recordings"):
+            src.discover_changes(db, None)
+        with pytest.raises(RuntimeError, match="Recordings"):
+            src.get_current_ids()
+
+    def test_current_ids_include_unindexed_recordings(self, tenant):
+        tenant.add(uid(1), "Indexed")
+        tenant.add(uid(2), "Not indexed", searchable=False)
+        assert make_source().get_current_ids() == {uid(1), uid(2)}
+
+    def test_not_listed_when_include_own_disabled(self, tenant, db):
+        tenant.add(uid(2), "Not indexed", searchable=False)
+        src = make_source(include_own=False)
+        assert self._ids(src, db) == set()
+        assert tenant.folder_requests == []
+
+    def test_non_recording_entries_are_ignored(self, tenant, db):
+        tenant.folder_extra_entries = [
+            {"id": "01X", "name": "Subfolder", "folder": {"childCount": 1}},
+            {"id": "01Y", "name": "holiday.mp4", "file": {}, "sharepointIds": {}},
+            {
+                "id": "01Z",
+                "name": "Budget-20260301_090000-Meeting Recording.mp4",
+                "file": {},
+                "sharepointIds": {"listItemUniqueId": "not-a-guid"},
+            },
+        ]
+        tenant.add(uid(1), "Real")
+        assert self._ids(make_source(), db) == {uid(1)}
+
+    def test_since_days_and_title_filters_apply_to_listing_hits(self, tenant, db):
+        now = datetime.now(UTC)
+        tenant.add(
+            uid(1),
+            "x",
+            searchable=False,
+            modified=now - timedelta(days=400),
+            file_name="Old call-20250101_090000-Meeting Transcript.mp4",
+        )
+        tenant.add(
+            uid(2),
+            "x",
+            searchable=False,
+            modified=now,
+            file_name="Private chat-20261201_090000-Meeting Transcript.mp4",
+        )
+        tenant.add(
+            uid(3),
+            "x",
+            searchable=False,
+            modified=now,
+            file_name="Keep me-20261201_100000-Meeting Transcript.mp4",
+        )
+        src = make_source(since_days=30, exclude_titles=["private*"])
+        assert self._ids(src, db) == {uid(3)}
+
+    def test_next_link_to_another_host_is_refused(self, tenant, db):
+        tenant.add(uid(1), "Indexed")
+        orig = tenant._folder
+
+        def evil(request, web):
+            resp = orig(request, web)
+            body = resp.json()
+            body["@odata.nextLink"] = "https://evil.example.com/steal"
+            return httpx.Response(200, json=body)
+
+        tenant._folder = evil  # type: ignore[method-assign]
+        with pytest.raises(ValueError, match="unrelated host"):
+            make_source().discover_changes(db, None)
+
+
 # ------------------------------------------------------------ invited scope
 THIRD_PERSONAL = f"{MY}/personal/pat_third_contoso_com"
 MEMBER_SITE = f"{TEAM}/sites/Project"

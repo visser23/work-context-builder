@@ -3,6 +3,18 @@
 All notable changes to this project are documented here. The project follows
 [Semantic Versioning](https://semver.org/).
 
+## [1.8.1]
+
+### Fixed
+- **Teams transcripts missing for meetings in your own OneDrive.** Discovery relied only on
+  SharePoint Search, whose index of a OneDrive can go stale (one account's index stopped at
+  19 May while new recordings kept arriving), so e.g. the 10 Dec "NHS / ORCHA catch-up" and
+  two November transcripts were never synced. With `include_own` (the default) the
+  `Recordings` folder is now also listed directly via the OneDrive API, independent of the
+  search index. Search hits still win on duplicates (titles of already-mirrored items stay
+  stable). A missing folder is "no recordings"; any other listing failure aborts the source
+  rather than returning a partial set (which reconciliation would read as deletions).
+
 ## [1.8.0]
 
 ### Added

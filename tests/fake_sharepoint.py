@@ -41,6 +41,11 @@ class FakeTenant:
         # Sites (web URLs) where the logged-in user holds "add items" rights.
         self.contributor_webs: set[str] = set()
         self.permission_status = 200
+        # Own-OneDrive ``Recordings`` folder listing (the search-independent discovery path).
+        self.folder_status = 200
+        self.folder_requests: list[httpx.Request] = []
+        self.folder_page_override: int | None = None
+        self.folder_extra_entries: list[dict] = []
 
     def add(
         self,
@@ -55,9 +60,11 @@ class FakeTenant:
         status: int = 200,
         entries: list[dict] | None = None,
         json_status: int = 200,
+        searchable: bool = True,
     ) -> None:
         self.recordings[uid] = {
             "uid": uid,
+            "searchable": searchable,
             "title": title,
             "web": web,
             "scope": scope,
@@ -125,6 +132,8 @@ class FakeTenant:
             )
         if path.endswith("/_api/search/query"):
             return self._search(parse_qs(url.query.decode()))
+        if path.endswith("/_api/v2.1/drive/root:/Recordings:/children"):
+            return self._folder(request, f"https://{url.host}{path.split('/_api/')[0]}")
 
         match = re.search(r"/items/(?P<uid>[0-9a-f-]{36})(?P<rest>/.*)?$", path)
         if match:
@@ -149,6 +158,7 @@ class FakeTenant:
         else:
             m = re.search(r'path:"([^"]+)"', query)
             wanted = [r for r in self.recordings.values() if m and r["web"].startswith(m[1])]
+        wanted = [r for r in wanted if r["searchable"]]
         wanted.sort(key=lambda r: r["modified"], reverse=True)
         page = wanted[start : start + limit]
         rows = [
@@ -177,6 +187,43 @@ class FakeTenant:
                 }
             },
         )
+
+    def _folder(self, request: httpx.Request, web: str) -> httpx.Response:
+        """``GET <personal>/_api/v2.1/drive/root:/Recordings:/children`` (paged)."""
+        self.folder_requests.append(request)
+        if self.folder_status != 200:
+            return httpx.Response(self.folder_status, json={"error": {"code": "x"}})
+        qs = parse_qs(request.url.query.decode())
+        top = self.folder_page_override or int(qs.get("$top", ["200"])[0])
+        skip = int(qs.get("$skiptoken", ["0"])[0])
+        own = sorted(
+            (r for r in self.recordings.values() if r["web"] == web),
+            key=lambda r: r["modified"],
+            reverse=True,
+        )
+        entries = [
+            {
+                "id": "01" + r["uid"].replace("-", "").upper()[:32],
+                "name": r["file_name"],
+                "size": 1000,
+                "lastModifiedDateTime": r["modified"].strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "file": {"mimeType": "video/mp4"},
+                "sharepointIds": {
+                    "siteId": SITE_ID,
+                    "webId": WEB_ID,
+                    "listId": LIST_ID,
+                    "listItemUniqueId": r["uid"],
+                },
+            }
+            for r in own
+        ] + self.folder_extra_entries
+        body: dict = {"value": entries[skip : skip + top]}
+        if skip + top < len(entries):
+            body["@odata.nextLink"] = (
+                f"{web}/_api/v2.1/drive/root:/Recordings:/children"
+                f"?$top={top}&$skiptoken={skip + top}"
+            )
+        return httpx.Response(200, json=body)
 
     def _item(self, uid: str, rest: str, qs: dict[str, list[str]]) -> httpx.Response:
         rec = self.recordings.get(uid)

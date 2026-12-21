@@ -71,6 +71,8 @@ logger = logging.getLogger(__name__)
 REQUEST_TIMEOUT = 120.0
 SEARCH_PAGE_SIZE = 500
 MAX_HITS_PER_QUERY = 20_000
+FOLDER_PAGE_SIZE = 200
+MAX_FOLDER_PAGES = 500
 MAX_RETRIES = 4
 MAX_RETRY_WAIT_SECONDS = 30.0
 # Recordings modified more recently than this are always re-checked: the
@@ -350,6 +352,14 @@ class TeamsTranscriptSource(Source):
                 if hit:
                     by_uid.setdefault(hit.uid, hit)
 
+        # SharePoint Search is eventually consistent and can go stale for a OneDrive
+        # (the index for one account stopped at May while recordings kept arriving), so
+        # the user's own Recordings folder is also listed directly. Search hits are added
+        # first and win, which keeps titles stable for items already mirrored.
+        if self.config.include_own and personal_url:
+            for hit in self._list_own_recordings(personal_url):
+                by_uid.setdefault(hit.uid, hit)
+
         if self.config.include_invited or self.config.include_all_sites:
             everything = [
                 hit
@@ -495,6 +505,68 @@ class TeamsTranscriptSource(Source):
                 break
         logger.debug("Transcripts/%s: query returned %d rows", self.name, len(rows))
         return rows
+
+    def _list_own_recordings(self, personal_url: str) -> list[RecordingHit]:
+        """List the Teams recordings in the user's own OneDrive ``Recordings`` folder.
+
+        Independent of the search index. A missing folder means "no recordings yet";
+        any other failure raises so a partial listing can never make reconciliation
+        treat still-existing transcripts as deleted.
+        """
+        hits: list[RecordingHit] = []
+        url: str | None = f"{personal_url}/_api/v2.1/drive/root:/Recordings:/children"
+        params: dict[str, str] | None = {
+            "$top": str(FOLDER_PAGE_SIZE),
+            "select": "id,name,size,lastModifiedDateTime,sharepointIds,file",
+        }
+        for _ in range(MAX_FOLDER_PAGES):
+            if not url:
+                break
+            resp = self._get(url, params=params)
+            params = None  # the next link already carries the query
+            if resp.status_code == 404:
+                break
+            if resp.status_code != 200:
+                raise RuntimeError(
+                    f"Recordings folder listing failed (HTTP {resp.status_code}) for {personal_url}"
+                )
+            data = resp.json()
+            for entry in data.get("value", []):
+                hit = self._entry_to_hit(entry, personal_url)
+                if hit:
+                    hits.append(hit)
+            url = data.get("@odata.nextLink")
+        else:
+            raise RuntimeError(f"Recordings folder listing for {personal_url} did not end")
+        logger.debug("Transcripts/%s: Recordings folder listed %d recordings", self.name, len(hits))
+        return hits
+
+    @staticmethod
+    def _entry_to_hit(entry: dict[str, Any], web_url: str) -> RecordingHit | None:
+        """Turn a ``v2.1`` folder entry into a hit; ``None`` unless it is a Teams recording."""
+        name = str(entry.get("name") or "")
+        if "file" not in entry or not name.lower().endswith(".mp4"):
+            return None
+        stem = name[: -len(".mp4")]
+        if not _FILENAME_SUFFIX_RE.search(stem):
+            return None
+        ids = entry.get("sharepointIds") or {}
+        uid = str(ids.get("listItemUniqueId") or "").strip("{}").lower()
+        try:
+            uuid.UUID(uid)
+        except ValueError:
+            return None
+        size = entry.get("size")
+        return RecordingHit(
+            uid=uid,
+            title=" ".join(_FILENAME_SUFFIX_RE.sub("", stem).split()),
+            web_url=web_url,
+            site_id=str(ids.get("siteId") or ""),
+            web_id=str(ids.get("webId") or ""),
+            list_id=str(ids.get("listId") or ""),
+            modified=_parse_dt(entry.get("lastModifiedDateTime")),
+            size=size if isinstance(size, int) else None,
+        )
 
     def _row_to_hit(self, row: dict[str, str]) -> RecordingHit | None:
         uid = (row.get("UniqueId") or "").strip("{}").lower()
