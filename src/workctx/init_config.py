@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 import click
@@ -9,6 +10,100 @@ import yaml
 from rich.console import Console
 
 console = Console()
+
+SYNC_CHOICES = "1 = daily, 2 = twice a day, 4-5 = if you use it all day, up to 48"
+
+
+def prompt_schedule() -> dict:
+    """Ask how often the daemon should sync. Returns a ``schedule:`` mapping."""
+    console.print()
+    console.print("[bold]Sync frequency[/bold]")
+    console.print(
+        "  The background daemon syncs opportunistically. Each sync costs API calls on every "
+        "source,\n  so pick what you actually need. Browsing a live project all day? 4-5 is "
+        "plenty."
+    )
+    per_day = click.prompt(
+        f"Syncs per day ({SYNC_CHOICES})", type=click.IntRange(1, 48), default=1
+    )
+    schedule: dict = {"syncs_per_day": per_day}
+    if per_day > 1 and click.confirm(
+        "Restrict routine syncs to working hours (e.g. 07:00-20:00)?", default=False
+    ):
+        while True:
+            window = click.prompt("Active hours (local time, HH:MM-HH:MM)", default="07:00-20:00")
+            try:
+                from workctx.config import ScheduleConfig
+
+                schedule["active_hours"] = ScheduleConfig(active_hours=window).active_hours
+                break
+            except ValueError as exc:
+                console.print(f"  [red]{exc}[/red]")
+    return schedule
+
+
+def set_schedule_in_file(
+    path: Path,
+    *,
+    syncs_per_day: int | None = None,
+    active_hours: str | None = None,
+    clear_active_hours: bool = False,
+) -> dict:
+    """Rewrite only the ``schedule:`` block of a config file, preserving all other text.
+
+    Comments and layout elsewhere in the file are untouched. The result is validated
+    (and the original kept) before anything is written. Returns the new mapping.
+    """
+    from workctx.config import ScheduleConfig, load_config
+
+    text = path.read_text(encoding="utf-8")
+    data = yaml.safe_load(text) or {}
+    current = dict(data.get("schedule") or {})
+    if syncs_per_day is not None:
+        current["syncs_per_day"] = syncs_per_day
+    if clear_active_hours:
+        current.pop("active_hours", None)
+    if active_hours is not None:
+        current["active_hours"] = active_hours
+    # Validate before touching the file (raises ValueError/ValidationError).
+    normalised = ScheduleConfig(**current)
+    new_map: dict = {}
+    for key in ("hour", "minute"):
+        if key in current:
+            new_map[key] = current[key]
+    new_map["syncs_per_day"] = normalised.syncs_per_day
+    if normalised.active_hours:
+        new_map["active_hours"] = normalised.active_hours
+    block = "schedule:\n" + "".join(f"  {k}: {_yaml_scalar(v)}\n" for k, v in new_map.items())
+
+    lines = text.splitlines(keepends=True)
+    start = next((i for i, ln in enumerate(lines) if re.match(r"^schedule:", ln)), None)
+    if start is None:
+        sep = "" if text.endswith("\n") or not text else "\n"
+        new_text = f"{text}{sep}\n{block}"
+    else:
+        end = start + 1
+        while end < len(lines) and not re.match(r"^[^\s#]", lines[end]):
+            end += 1
+        # Keep trailing blank/comment lines that belong to whatever follows.
+        while end > start + 1 and (not lines[end - 1].strip() or lines[end - 1].lstrip()[0] == "#"):
+            end -= 1
+        new_text = "".join(lines[:start]) + block + "".join(lines[end:])
+
+    # The whole file must still be a valid config before it replaces the original.
+    staged = path.with_name(path.name + ".tmp")
+    staged.write_text(new_text, encoding="utf-8")
+    try:
+        load_config(staged)
+    except Exception:
+        staged.unlink(missing_ok=True)
+        raise
+    staged.replace(path)
+    return new_map
+
+
+def _yaml_scalar(value: object) -> str:
+    return f'"{value}"' if isinstance(value, str) else str(value)
 
 
 def interactive_init() -> None:
@@ -44,7 +139,7 @@ def interactive_init() -> None:
             "name": project_name,
             "output_root": output_root,
         },
-        "schedule": {"hour": 5, "minute": 30},
+        "schedule": {"syncs_per_day": 1},
         "sync": {
             "overlap_minutes": 15,
             "reconciliation_days": 7,
@@ -144,10 +239,7 @@ def interactive_init() -> None:
     else:
         config["notifications"]["telegram"] = {"enabled": False}
 
-    hour = click.prompt("Schedule hour (24h)", type=int, default=5)
-    minute = click.prompt("Schedule minute", type=int, default=30)
-    config["schedule"]["hour"] = hour
-    config["schedule"]["minute"] = minute
+    config["schedule"] = prompt_schedule()
 
     config_filename = f"{project_id}.yaml"
     config_path = Path.cwd() / config_filename

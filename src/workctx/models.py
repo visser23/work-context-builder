@@ -19,6 +19,7 @@ class SourceType(enum.StrEnum):
     EMAIL = "email"
     CALENDAR = "calendar"
     SLACK = "slack"
+    MCP = "mcp"
 
 
 class RunStatus(enum.StrEnum):
@@ -121,6 +122,11 @@ class FrontMatter(BaseModel):
     workspace: str | None = None
     channel: str | None = None
     message_count: int | None = None
+    # MCP-delivered content (only set for ``mcp`` sources)
+    mcp_request: str | None = None
+    mcp_tool: str | None = None
+    mcp_resource: str | None = None
+    retrieved_at: str | None = None
 
     def to_yaml_str(self) -> str:
         """Render as YAML front matter block."""

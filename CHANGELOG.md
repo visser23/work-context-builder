@@ -3,6 +3,39 @@
 All notable changes to this project are documented here. The project follows
 [Semantic Versioning](https://semver.org/).
 
+## [1.8.0]
+
+### Added
+- **MCP sources** (`sources.mcp`) — mirror anything an MCP server exposes (Figma is the worked
+  example) as read-only Markdown, through an agent you already use. Not an API integration:
+  the daemon writes *request files*, an agent with the server connected fulfils them into a
+  response folder and runs `workctx mcp complete`, and the next sync ingests them under
+  `mcp/<source>/` with provenance (`source_url`, `mcp_tool`, `retrieved_at`, ...).
+  - Safe by construction: nonce-matched completion marker (stale answers never settle a newer
+    request), nothing ingested while a request is in flight, previous copies protected,
+    validation before acceptance, tool whitelist, content treated as data.
+  - Cost controls: per-request `max_tool_calls`, `freshness_check` (an unchanged refresh costs
+    one call), per-server daily/monthly budgets from a usage ledger, `refresh_hours` /
+    `retry_hours`; configs that could never run are rejected.
+  - `workctx mcp guide | example | status | requests | show | request | tick | validate | complete`,
+    generated `_mcp/AGENT_GUIDE.md` and `PENDING.md`, macOS/Telegram notifications and a
+    Telegram `/mcp` command; `AGENTS.md`/`CLAUDE.md` point agents at the guide.
+  - Optional unattended mode: `agent:` runs a headless agent (`claude -p`, `cursor-agent -p`,
+    `codex exec`...) with no shell, a timeout and a log; only the files it leaves are trusted.
+  - `doctor` checks MCP sources (write-looking tools, agent binary, budgets).
+  - Docs: README section and `MCP.md` (Figma walkthrough, MCP spec and Figma
+    rate-limit citations, cost guidance, privacy note); `tests/fake_mcp_server.py` for trying it
+    without an account.
+- **Configurable sync frequency**: `schedule.syncs_per_day` (1-48, default 1) and
+  `schedule.active_hours` (`"07:00-20:00"`, may wrap midnight). The daemon syncs when the stalest
+  source is older than the interval; manual/Telegram syncs and a source's first sync ignore the
+  window. Set it in `workctx init`, `setup.sh`, `setup.ps1`, or any time with `workctx schedule`
+  (rewrites only the `schedule:` block, validates before saving). `doctor` shows the cadence.
+
+### Changed
+- `schedule.hour`/`minute` are now legacy (still used by `install-schedule`).
+- Daemon status text, `install-service` output and the Telegram help describe the new cadence.
+
 ## [1.7.0]
 
 ### Added

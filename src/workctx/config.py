@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import re
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Literal
 
 import yaml
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, Field, PrivateAttr, field_validator, model_validator
 
 
 class AuthConfig(BaseModel):
@@ -211,6 +213,188 @@ class SlackSource(BrowserSessionSource):
     automatically when the session has lapsed)."""
 
 
+_SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$")
+_TOOL_NAME_RE = re.compile(r"^[A-Za-z0-9_.:/-]{1,100}$")
+
+# Tool-name prefixes that suggest a tool *changes* something. The mirror is read-only by
+# design, so ``workctx doctor`` flags any of these listed under ``allowed_tools``.
+WRITE_TOOL_HINTS = (
+    "create",
+    "update",
+    "delete",
+    "remove",
+    "write",
+    "set_",
+    "send",
+    "add_",
+    "generate",
+    "upload",
+    "save",
+    "post",
+    "publish",
+    "commit",
+    "merge",
+    "push",
+    "edit",
+    "patch",
+    "import",
+    "html_to",
+    "use_figma",
+)
+
+
+def looks_like_write_tool(tool: str) -> bool:
+    """Heuristic: does this MCP tool name suggest it modifies the remote system?"""
+    bare = tool.rsplit("__", 1)[-1].rsplit("/", 1)[-1].lower()
+    return bare.startswith(WRITE_TOOL_HINTS)
+
+
+class McpServer(BaseModel):
+    """How the *agent* reaches an MCP server.
+
+    The daemon never connects to this server itself. These details are written into
+    each request file so the agent that fulfils it (Cursor, Claude Code, Codex ...)
+    knows which of its configured MCP servers to use and which tools it may call.
+    """
+
+    name: str
+    """The server's name in the agent's own MCP configuration (e.g. ``figma``)."""
+    url: str | None = None
+    """Remote (streamable HTTP) endpoint, e.g. ``https://mcp.figma.com/mcp``. Informational."""
+    command: list[str] | None = None
+    """Local (stdio) launch command, as an alternative to ``url``. Informational."""
+    docs: str | None = None
+    """Link to the server's documentation (shown to the agent)."""
+    allowed_tools: list[str] = Field(default_factory=list)
+    """Read-only tools the agent may call. Anything else is off limits. Empty means
+    "any tool that only reads"."""
+    budget_per_day: int | None = Field(default=None, ge=1)
+    """Max tool calls per rolling 24 h across this server's requests (a request is not
+    raised if its ``max_tool_calls`` would exceed what is left)."""
+    budget_per_month: int | None = Field(default=None, ge=1)
+    """Max tool calls per rolling 30 days (e.g. Figma View/Collab seats: 20 per month)."""
+
+    @field_validator("allowed_tools")
+    @classmethod
+    def _valid_tools(cls, tools: list[str]) -> list[str]:
+        for tool in tools:
+            if not _TOOL_NAME_RE.match(tool):
+                raise ValueError(f"Invalid MCP tool name: {tool!r}")
+        return tools
+
+
+class McpRequest(BaseModel):
+    """One recurring piece of content the agent is asked to fetch."""
+
+    id: str
+    title: str | None = None
+    instructions: str
+    """What to fetch and how to shape it, written for the agent."""
+    targets: list[str] = Field(default_factory=list)
+    """URLs / IDs / queries the instructions apply to (e.g. Figma file links)."""
+    enabled: bool = True
+    refresh_hours: float | None = Field(default=None, gt=0)
+    """How often to ask again. Default: the source's ``refresh_hours``."""
+    max_tool_calls: int = Field(default=20, ge=1)
+    """Budget for one fulfilment. The agent must stop here and report what it did."""
+    max_documents: int = Field(default=50, ge=1)
+    """At most this many Markdown documents are ingested from the response."""
+    freshness_check: str | None = None
+    """A cheap check the agent should run first; if nothing changed it reports
+    ``unchanged`` and skips the expensive calls."""
+
+    @field_validator("id")
+    @classmethod
+    def _slug(cls, v: str) -> str:
+        if not _SLUG_RE.match(v) or ".." in v:
+            raise ValueError(
+                f"Invalid request id {v!r}: use letters, digits, '.', '_' or '-' (no spaces)."
+            )
+        return v
+
+    @field_validator("instructions")
+    @classmethod
+    def _non_empty(cls, v: str) -> str:
+        if not v.strip():
+            raise ValueError("instructions must not be empty")
+        return v
+
+
+class McpAgentRunner(BaseModel):
+    """Optionally let the daemon launch a headless agent to fulfil requests itself."""
+
+    command: list[str] = Field(min_length=1)
+    """Program and arguments (no shell). ``{prompt}``, ``{guide}``, ``{workspace}`` and
+    ``{source}`` are substituted. Use an absolute path: the daemon has a minimal PATH."""
+    timeout_minutes: int = Field(default=30, ge=1)
+    min_interval_minutes: int = Field(default=60, ge=1)
+    """Never launch the agent for this source more often than this."""
+
+
+class McpSource(BaseModel):
+    """An MCP server whose content is mirrored by an agent, through request files.
+
+    Not a live API integration: the daemon writes *request files*, an agent with the
+    server connected fulfils them by writing Markdown into the response folder, and the
+    next sync ingests those files like any other source.
+    """
+
+    name: str
+    description: str | None = None
+    server: McpServer
+    requests: list[McpRequest] = Field(min_length=1)
+    refresh_hours: float = Field(default=24.0, gt=0)
+    """Default cadence for this source's requests (each can override it)."""
+    retry_hours: float = Field(default=6.0, gt=0)
+    """How long to wait before asking again after the agent reports a failure."""
+    agent: McpAgentRunner | None = None
+
+    @field_validator("name")
+    @classmethod
+    def _slug(cls, v: str) -> str:
+        if not _SLUG_RE.match(v) or ".." in v:
+            raise ValueError(
+                f"Invalid MCP source name {v!r}: use letters, digits, '.', '_' or '-' (no spaces)."
+            )
+        return v
+
+    @model_validator(mode="after")
+    def _check(self) -> McpSource:
+        ids = [r.id for r in self.requests]
+        dupes = sorted({i for i in ids if ids.count(i) > 1})
+        if dupes:
+            raise ValueError(f"MCP source '{self.name}': duplicate request id(s): {dupes}")
+        for req in self.requests:
+            for label, cap in (
+                ("budget_per_day", self.server.budget_per_day),
+                ("budget_per_month", self.server.budget_per_month),
+            ):
+                if cap is not None and req.max_tool_calls > cap:
+                    raise ValueError(
+                        f"MCP source '{self.name}': request '{req.id}' allows "
+                        f"{req.max_tool_calls} tool calls but server.{label} is only {cap}, "
+                        "so it could never run. Lower max_tool_calls or raise the budget."
+                    )
+        return self
+
+    def refresh_for(self, request: McpRequest) -> float:
+        return request.refresh_hours if request.refresh_hours else self.refresh_hours
+
+
+class McpSettings(BaseModel):
+    """Project-wide MCP settings."""
+
+    workspace: str | None = None
+    """Where request and response files live. Default: ``<output_root>/_mcp``."""
+    max_document_bytes: int = Field(default=2_000_000, ge=1_000)
+    """Response documents larger than this are skipped (and reported)."""
+
+    @field_validator("workspace")
+    @classmethod
+    def _expand(cls, v: str | None) -> str | None:
+        return str(Path(v).expanduser()) if v else v
+
+
 class SourcesConfig(BaseModel):
     confluence: list[ConfluenceSource] = Field(default_factory=list)
     jira: list[JiraSource] = Field(default_factory=list)
@@ -220,6 +404,7 @@ class SourcesConfig(BaseModel):
     mail: list[MailSource] = Field(default_factory=list)
     calendar: list[CalendarSource] = Field(default_factory=list)
     slack: list[SlackSource] = Field(default_factory=list)
+    mcp: list[McpSource] = Field(default_factory=list)
 
     def all_names(self) -> list[str]:
         """Names of every configured source, across all source types."""
@@ -232,6 +417,7 @@ class SourcesConfig(BaseModel):
             self.mail,
             self.calendar,
             self.slack,
+            self.mcp,
         ]
         return [src.name for group in groups for src in group]
 
@@ -258,9 +444,69 @@ class SourcesConfig(BaseModel):
         return self
 
 
+_ACTIVE_HOURS_RE = re.compile(r"^\s*(\d{1,2}):(\d{2})\s*-\s*(\d{1,2}):(\d{2})\s*$")
+
+
 class ScheduleConfig(BaseModel):
+    """When the daemon syncs.
+
+    The daemon is opportunistic: it syncs whenever the stalest source is older than
+    ``interval_hours`` (and the clock is inside ``active_hours``, if set). ``hour`` and
+    ``minute`` are only used by the legacy fixed-time ``install-schedule`` command.
+    """
+
     hour: int = 5
     minute: int = 30
+    syncs_per_day: int = Field(default=1, ge=1, le=48)
+    """How many syncs per day. With ``active_hours`` they are spread across that window."""
+    active_hours: str | None = None
+    """Local-time window ``"HH:MM-HH:MM"`` (e.g. ``"07:00-20:00"``) outside which routine
+    syncs are not started. May wrap midnight (``"22:00-06:00"``). Manual and Telegram
+    syncs ignore it."""
+
+    @field_validator("active_hours")
+    @classmethod
+    def _valid_window(cls, v: str | None) -> str | None:
+        if v is None or not v.strip():
+            return None
+        match = _ACTIVE_HOURS_RE.match(v)
+        if not match:
+            raise ValueError("active_hours must look like '07:00-20:00'")
+        h1, m1, h2, m2 = (int(g) for g in match.groups())
+        if not (0 <= h1 <= 23 and 0 <= h2 <= 23 and 0 <= m1 <= 59 and 0 <= m2 <= 59):
+            raise ValueError("active_hours has an out-of-range time")
+        if (h1, m1) == (h2, m2):
+            raise ValueError("active_hours start and end must differ")
+        return f"{h1:02d}:{m1:02d}-{h2:02d}:{m2:02d}"
+
+    def _window_minutes(self) -> tuple[int, int] | None:
+        if not self.active_hours:
+            return None
+        match = _ACTIVE_HOURS_RE.match(self.active_hours)
+        assert match
+        h1, m1, h2, m2 = (int(g) for g in match.groups())
+        return h1 * 60 + m1, h2 * 60 + m2
+
+    @property
+    def interval_hours(self) -> float:
+        """Minimum spacing between routine syncs."""
+        window = self._window_minutes()
+        if window is None:
+            return 24.0 / self.syncs_per_day
+        start, end = window
+        length = (end - start) % (24 * 60)
+        return (length / 60.0) / self.syncs_per_day
+
+    def in_active_hours(self, local_now: datetime) -> bool:
+        """True if routine syncs may start at ``local_now`` (a local-time datetime)."""
+        window = self._window_minutes()
+        if window is None:
+            return True
+        start, end = window
+        minute = local_now.hour * 60 + local_now.minute
+        if start < end:
+            return start <= minute < end
+        return minute >= start or minute < end
 
 
 class SyncConfig(BaseModel):
@@ -313,6 +559,21 @@ class ProjectConfig(BaseModel):
     sync: SyncConfig = Field(default_factory=SyncConfig)
     sources: SourcesConfig = Field(default_factory=SourcesConfig)
     notifications: NotificationsConfig = Field(default_factory=NotificationsConfig)
+    mcp: McpSettings = Field(default_factory=McpSettings)
+
+    _source_path: Path | None = PrivateAttr(default=None)
+
+    @property
+    def source_path(self) -> Path | None:
+        """The YAML file this configuration was loaded from (``None`` if built in code)."""
+        return self._source_path
+
+    @property
+    def mcp_workspace_path(self) -> Path:
+        """Folder holding MCP request/response files (outside the corpus proper)."""
+        if self.mcp.workspace:
+            return Path(self.mcp.workspace)
+        return self.output_root_path / "_mcp"
 
     @property
     def state_dir(self) -> Path:
@@ -349,4 +610,6 @@ def load_config(path: str | Path) -> ProjectConfig:
     if not isinstance(raw, dict):
         raise ValueError(f"Invalid configuration file: {config_path}")
 
-    return ProjectConfig.model_validate(raw)
+    config = ProjectConfig.model_validate(raw)
+    config._source_path = config_path.resolve()
+    return config
