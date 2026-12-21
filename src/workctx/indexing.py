@@ -190,7 +190,7 @@ class SearchIndex:
         count = 0
         for md_file in output_root.rglob("*.md"):
             rel_path = str(md_file.relative_to(output_root))
-            if rel_path.startswith("_meta/") or rel_path in (
+            if rel_path.startswith(("_meta/", "_mcp/")) or rel_path in (
                 "CONTEXT.md",
                 "AGENTS.md",
                 "CLAUDE.md",

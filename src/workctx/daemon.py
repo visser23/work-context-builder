@@ -1,13 +1,16 @@
-"""Background daemon: daily sync + Telegram command polling.
+"""Background daemon: scheduled sync, MCP request housekeeping, Telegram commands.
 
 Designed to run as a persistent background service managed by
 launchd (macOS), systemd (Linux), or Task Scheduler (Windows).
 
 On each loop iteration:
-  1. Check if a daily sync is due (last success > 24h ago)
+  1. Check if a sync is due (stalest source older than ``schedule.interval_hours``,
+     inside ``schedule.active_hours`` if configured)
   2. Check the output folder still holds what the index says (repair sync if not)
-  3. Poll Telegram for inbound commands (/sync, /status, /help)
-  4. Sleep and repeat
+  3. Service the MCP workspace: raise due requests, announce them, optionally launch a
+     headless agent, and ingest answers as soon as they arrive
+  4. Poll Telegram for inbound commands (/sync, /status, /mcp, /help)
+  5. Sleep and repeat
 """
 
 from __future__ import annotations
@@ -18,6 +21,7 @@ import threading
 import time
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 
 from workctx.config import ProjectConfig, load_config
 from workctx.drift import drift_report
@@ -26,7 +30,7 @@ from workctx.state import StateDB
 
 logger = logging.getLogger(__name__)
 
-SYNC_INTERVAL_HOURS = 24
+SYNC_INTERVAL_HOURS = 24  # default; the live value is ``config.schedule.interval_hours``
 POLL_INTERVAL_SECONDS = 10
 LOOP_SLEEP_SECONDS = 30
 COOKIE_KEEPALIVE_HOURS = 4
@@ -78,6 +82,12 @@ class Daemon:
         self._last_cookie_keepalive: datetime | None = None
         self._last_drift_check: datetime | None = None
         self._notified_messages: dict[str, datetime] = {}
+        self._mcp_announced: set[tuple[str, str, str]] = set()
+        self._mcp_ingest_tried: set[tuple[str, str, str]] = set()
+        self._mcp_failed_announced: set[tuple[str, str, str]] = set()
+        self._mcp_failures_seeded = False
+        self._mcp_agent_last: dict[str, datetime] = {}
+        self._mcp_agent_threads: dict[str, threading.Thread] = {}
 
     def run(self) -> None:
         """Run the daemon loop until SIGTERM/SIGINT."""
@@ -100,6 +110,7 @@ class Daemon:
             while self._running:
                 self._check_and_sync()
                 self._check_drift()
+                self._check_mcp()
                 self._check_cookie_keepalive()
                 time.sleep(LOOP_SLEEP_SECONDS)
         finally:
@@ -107,7 +118,13 @@ class Daemon:
                 tg_poller.stop()
             logger.info("Daemon stopped")
 
-    def trigger_sync(self, *, full: bool = False, source: str = "schedule") -> str:
+    def trigger_sync(
+        self,
+        *,
+        full: bool = False,
+        source: str = "schedule",
+        only_sources: frozenset[str] | None = None,
+    ) -> str:
         """Trigger a sync run. Returns a status message."""
         with self._sync_lock:
             if self._syncing:
@@ -115,7 +132,7 @@ class Daemon:
             self._syncing = True
 
         try:
-            return self._do_sync(full=full, source=source)
+            return self._do_sync(full=full, source=source, only_sources=only_sources)
         finally:
             self._syncing = False
 
@@ -142,10 +159,12 @@ class Daemon:
         return "\n".join(lines)
 
     def _check_and_sync(self) -> None:
-        """Check if daily sync is due and run if needed.
+        """Check if a routine sync is due and run if needed.
 
-        Triggers when the *stalest* source exceeds the sync interval,
-        or when any source has never been synced.
+        Triggers when the *stalest* source exceeds ``schedule.interval_hours`` (24 h
+        divided by ``syncs_per_day``, or the active window divided by it), or when any
+        source has never been synced. Routine syncs only start inside
+        ``schedule.active_hours``; the very first sync of a source does not wait for it.
         """
         if self._syncing:
             return
@@ -167,9 +186,12 @@ class Daemon:
 
         now = datetime.now(UTC)
 
+        schedule = self.config.schedule
         if oldest_success:
             hours_since = (now - oldest_success).total_seconds() / 3600
-            if hours_since < SYNC_INTERVAL_HOURS:
+            if hours_since < schedule.interval_hours:
+                return
+            if not schedule.in_active_hours(datetime.now()):
                 return
 
         if self._last_sync_attempt:
@@ -177,8 +199,173 @@ class Daemon:
             if mins_since_attempt < retry_delay(self._consecutive_failures):
                 return
 
-        logger.info("Daily sync is due — triggering")
-        self.trigger_sync(source="daily-check")
+        logger.info("Scheduled sync is due (every %.1f h) — triggering", schedule.interval_hours)
+        self.trigger_sync(source="schedule-check")
+
+    # ── MCP bridge ────────────────────────────────────────────────
+
+    def _check_mcp(self) -> None:
+        """Service the MCP workspace; never lets a problem here stop the daemon loop."""
+        if not self.config.sources.mcp:
+            return
+        try:
+            self._service_mcp()
+        except Exception:
+            logger.warning("MCP housekeeping failed", exc_info=True)
+
+    def _service_mcp(self) -> None:
+        """Raise due requests, announce them, launch agents, ingest fresh answers."""
+        from workctx.mcp.workspace import McpWorkspace
+
+        ws = McpWorkspace(self.config, self.config_path)
+        if not self._mcp_failures_seeded:
+            # Failures that predate this daemon run are old news; only report new ones.
+            self._mcp_failures_seeded = True
+            self._mcp_failed_announced.update(k for k, _ in self._failed_mcp_records(ws))
+        ws.tick()
+        self._announce_mcp_failures(ws)
+
+        waiting: dict[str, list[Any]] = {}
+        for src, _req, rec in ws.pending():
+            waiting.setdefault(src.name, []).append(rec)
+
+        unannounced: list[str] = []
+        for src in ws.sources():
+            for rec in waiting.get(src.name, []):
+                key = (src.name, rec.request_id, rec.nonce)
+                if key in self._mcp_announced:
+                    continue
+                self._mcp_announced.add(key)
+                if src.agent is None:
+                    unannounced.append(f"{src.name}/{rec.request_id}")
+        if unannounced:
+            self._notify(
+                f"MCP requests waiting: {', '.join(unannounced)}\n"
+                f"Ask your agent to follow {ws.guide_file}\n"
+                f"or run: {ws.cli('requests')}"
+            )
+
+        for src in ws.sources():
+            if src.agent is not None and waiting.get(src.name):
+                self._maybe_launch_agent(ws, src, waiting[src.name])
+
+        self._ingest_fresh_mcp_answers(ws)
+
+    @staticmethod
+    def _failed_mcp_records(ws: Any) -> list[tuple[tuple[str, str, str], Any]]:
+        """Every currently-failed request, keyed by (source, request, settled-at)."""
+        from workctx.mcp.protocol import RequestStatus
+
+        out = []
+        for src in ws.sources():
+            for req in src.requests:
+                rec = ws.load_record(src, req.id)
+                if rec is not None and rec.status is RequestStatus.FAILED:
+                    stamp = rec.settled_at.isoformat() if rec.settled_at else rec.nonce
+                    out.append(((src.name, req.id, stamp), rec))
+        return out
+
+    def _announce_mcp_failures(self, ws: Any) -> None:
+        """Tell the user about failed requests — whoever settled them (agent CLI or daemon)."""
+        for key, rec in self._failed_mcp_records(ws):
+            if key in self._mcp_failed_announced:
+                continue
+            self._mcp_failed_announced.add(key)
+            self._notify(
+                f"MCP request failed: {key[0]}/{key[1]}\n"
+                f"Reason: {rec.error or 'no reason given'}\n"
+                "It will be raised again after the source's retry_hours."
+            )
+
+    def _maybe_launch_agent(self, ws: Any, src: Any, recs: list[Any]) -> None:
+        thread = self._mcp_agent_threads.get(src.name)
+        if thread is not None and thread.is_alive():
+            return
+        now = datetime.now(UTC)
+        last = self._mcp_agent_last.get(src.name)
+        if last and (now - last).total_seconds() < src.agent.min_interval_minutes * 60:
+            return
+        self._mcp_agent_last[src.name] = now
+        thread = threading.Thread(
+            target=self._run_mcp_agent,
+            args=(ws, src, recs),
+            name=f"mcp-agent-{src.name}",
+            daemon=True,
+        )
+        self._mcp_agent_threads[src.name] = thread
+        thread.start()
+
+    def _run_mcp_agent(self, ws: Any, src: Any, recs: list[Any]) -> None:
+        from workctx.mcp.protocol import RequestStatus
+        from workctx.mcp.runner import run_agent
+
+        outcome = run_agent(ws, src, recs, log_dir=self.config.state_dir / "logs")
+        still_open = [
+            r.request_id
+            for r in recs
+            if (cur := ws.load_record(src, r.request_id)) and cur.status is RequestStatus.PENDING
+        ]
+        if not outcome.ok:
+            self._notify(
+                f"MCP agent failed for {src.name}\n{outcome.detail}\n"
+                f"Log: {outcome.log_path or 'n/a'}"
+            )
+        elif still_open:
+            self._notify(
+                f"MCP agent for {src.name} finished but left request(s) unanswered: "
+                f"{', '.join(still_open)}\nLog: {outcome.log_path or 'n/a'}"
+            )
+        else:
+            logger.info("MCP agent for %s completed its requests", src.name)
+
+    def _ingest_fresh_mcp_answers(self, ws: Any) -> None:
+        """Sync just the MCP sources whose agent delivered documents since their last sync."""
+        from workctx.mcp.protocol import RequestStatus
+
+        if self._syncing:
+            return
+        names: set[str] = set()
+        keys: list[tuple[str, str, str]] = []
+        db = StateDB(self.config.state_dir / "state.sqlite")
+        try:
+            for src in ws.sources():
+                cp = db.get_checkpoint(src.name)
+                last = cp.last_success if cp else None
+                for req in src.requests:
+                    rec = ws.load_record(src, req.id)
+                    if (
+                        rec is None
+                        or rec.status is not RequestStatus.FULFILLED
+                        or rec.result_status != "complete"
+                        or rec.settled_at is None
+                        or (last is not None and rec.settled_at <= last)
+                    ):
+                        continue
+                    key = (src.name, req.id, rec.settled_at.isoformat())
+                    if key not in self._mcp_ingest_tried:
+                        names.add(src.name)
+                        keys.append(key)
+        finally:
+            db.close()
+        if not names:
+            return
+        self._mcp_ingest_tried.update(keys)
+        logger.info("MCP answer(s) received for %s — ingesting", ", ".join(sorted(names)))
+        self.trigger_sync(source="mcp-answer", only_sources=frozenset(names))
+
+    def get_mcp_status(self) -> str:
+        """Human-readable MCP summary (Telegram ``/mcp``)."""
+        if not self.config.sources.mcp:
+            return "No MCP sources configured."
+        from workctx.mcp.workspace import McpWorkspace
+
+        rows = McpWorkspace(self.config, self.config_path).status_rows()
+        lines = []
+        for row in rows:
+            when = row.settled_at.strftime("%d %b %H:%M") if row.settled_at else "never"
+            lines.append(f"  {row.source}/{row.request_id}: {row.state} (last answer {when}, "
+                         f"{row.documents} docs)")
+        return "MCP requests:\n" + "\n".join(lines)
 
     def _check_drift(self) -> None:
         """Start a repair sync when indexed files are missing from the output folder.
@@ -286,7 +473,13 @@ class Daemon:
             logger.warning(msg)
             self._notify(msg)
 
-    def _do_sync(self, *, full: bool = False, source: str = "schedule") -> str:
+    def _do_sync(
+        self,
+        *,
+        full: bool = False,
+        source: str = "schedule",
+        only_sources: frozenset[str] | None = None,
+    ) -> str:
         """Execute a sync and return a result summary."""
         from workctx.sync import run_sync
 
@@ -297,7 +490,13 @@ class Daemon:
         logger.info("Sync started (run=%s, source=%s, full=%s)", run_id, source, full)
 
         try:
-            result = run_sync(self.config, run_id=run_id, full=full, quiet=True)
+            result = run_sync(
+                self.config,
+                run_id=run_id,
+                full=full,
+                quiet=True,
+                only_sources=only_sources,
+            )
         except Exception as e:
             msg = f"Sync failed: {e}"
             logger.error(msg, exc_info=True)
@@ -455,6 +654,9 @@ class TelegramPoller:
             status = self.daemon.get_status()
             self._reply(bot_token, chat_id, status)
 
+        elif text == "/mcp":
+            self._reply(bot_token, chat_id, self.daemon.get_mcp_status())
+
         elif text in ("/help", "/start"):
             self._reply(
                 bot_token,
@@ -463,6 +665,7 @@ class TelegramPoller:
                 "/sync — trigger incremental sync\n"
                 "/syncfull — trigger full sync\n"
                 "/status — show sync status\n"
+                "/mcp — show MCP request status\n"
                 "/help — this message",
             )
 

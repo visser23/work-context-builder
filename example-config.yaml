@@ -12,8 +12,12 @@ project:
   # state_dir: "~/Documents/WorkContext/my-project/_state"
 
 schedule:
-  hour: 5
-  minute: 30
+  # How many times a day the daemon syncs (1-48). Each sync costs API calls on every source:
+  # 1 = daily (default), 4-5 suits a project you work in all day.
+  syncs_per_day: 1
+  # Optional: only start routine syncs inside this local-time window (may wrap midnight).
+  # The syncs are spread across it. Manual and Telegram /sync ignore it.
+  # active_hours: "07:00-20:00"
 
 sync:
   overlap_minutes: 15
@@ -145,6 +149,35 @@ sources:
   #     # include_channels: ["team-*"]         # globs; default: everything you are in
   #     # exclude_channels: ["random", "*-alerts"]
   #     # include_threads: true
+
+  # ──────────────────────────────────────────────────────────
+  # MCP servers (via an agent) — read-only copies of anything an MCP server exposes
+  # ──────────────────────────────────────────────────────────
+  # The daemon never talks to MCP itself. It writes a request file; an agent that already
+  # has the MCP server connected (Cursor, Claude Code, Codex, ...) fulfils it by writing
+  # Markdown into a response folder and running `workctx mcp complete`. Tool calls can be
+  # metered or rate-limited, so every request has a cap and a refresh interval.
+  # Full guide: README "MCP sources" and MCP.md.  Print this example with
+  #   workctx mcp example
+  #
+  # mcp:
+  #   - name: "figma"
+  #     description: "Design source of truth"
+  #     server:
+  #       name: "figma"                        # the name in YOUR agent's MCP config
+  #       url: "https://mcp.figma.com/mcp"     # informational: tells the agent which server
+  #       allowed_tools: [whoami, get_metadata, get_design_context, get_variable_defs]
+  #       budget_per_day: 60                   # optional hard stop across all requests
+  #     refresh_hours: 24                      # how stale an answer may get
+  #     requests:
+  #       - id: "design-system"
+  #         title: "Design system"
+  #         targets: ["https://www.figma.com/design/<fileKey>/<name>?node-id=<id>"]
+  #         instructions: "Document the variables and the key components."
+  #         max_tool_calls: 12
+  #     # agent:                               # optional: let the daemon run a headless agent
+  #     #   command: ["/opt/homebrew/bin/claude", "-p", "{prompt}"]
+  #     #   timeout_minutes: 30
 
   # ──────────────────────────────────────────────────────────
   # Local folders — scan any directories on your filesystem

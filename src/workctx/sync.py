@@ -281,6 +281,7 @@ def run_sync(
             generate_chatgpt_instructions(config, output_root)
             generate_project_brief(config, db, output_root)
             generate_readme(config, output_root)
+            _service_mcp_workspace(config, only_sources)
 
         result.completed_at = datetime.now(UTC)
         result.status = result.aggregate_status()
@@ -303,6 +304,25 @@ def run_sync(
         lock.release()
 
     return result
+
+
+def _service_mcp_workspace(config: ProjectConfig, only_sources: frozenset[str] | None) -> None:
+    """Raise MCP requests that have fallen due (never lets a workspace problem fail a sync)."""
+    mcp_names = {s.name for s in config.sources.mcp}
+    if not mcp_names or (only_sources is not None and not (only_sources & mcp_names)):
+        return
+    try:
+        from workctx.mcp.workspace import McpWorkspace
+
+        report = McpWorkspace(config).tick()
+        if report.raised:
+            logger.info(
+                "MCP: %d request(s) now waiting for an agent: %s",
+                len(report.raised),
+                ", ".join(f"{r.source}/{r.request_id}" for r in report.raised),
+            )
+    except Exception:
+        logger.exception("MCP workspace housekeeping failed")
 
 
 def run_reconciliation(config: ProjectConfig, *, run_id: str, force: bool = False) -> None:
@@ -351,9 +371,11 @@ def _pick_pool(
 
 def _build_sources(config: ProjectConfig) -> list[Source]:
     """Instantiate source adapters from configuration."""
+    from workctx.mcp.workspace import McpWorkspace
     from workctx.sources.confluence import ConfluenceAdapter
     from workctx.sources.jira import JiraAdapter
     from workctx.sources.local_folder import LocalFolderAdapter
+    from workctx.sources.mcp import McpAdapter
     from workctx.sources.outlook import CalendarAdapter, MailAdapter
     from workctx.sources.sharepoint import SharePointLocalSource
     from workctx.sources.sharepoint_web import SharePointWebSource
@@ -402,6 +424,10 @@ def _build_sources(config: ProjectConfig) -> list[Source]:
         sources.append(
             SlackAdapter(slack_config, sharepoint_sources=sp_by_name, max_workers=max_workers)
         )
+    if config.sources.mcp:
+        mcp_workspace = McpWorkspace(config)
+        for mcp_config in config.sources.mcp:
+            sources.append(McpAdapter(mcp_config, mcp_workspace))
 
     return sources
 
@@ -661,7 +687,7 @@ def _write_and_index(
         space = change.metadata.get("space")
         project = change.metadata.get("project")
 
-        file_source_types = (SourceType.SHAREPOINT, SourceType.LOCAL_FOLDER)
+        file_source_types = (SourceType.SHAREPOINT, SourceType.LOCAL_FOLDER, SourceType.MCP)
 
         output_path = build_output_path(
             source.source_type,

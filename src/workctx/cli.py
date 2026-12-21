@@ -206,6 +206,17 @@ def _source_rows(cfg: Any) -> list[tuple[str, str, str, str]]:
         )
     for lf in src.local_folders:
         rows.append(("local", lf.name, "-", ", ".join(lf.paths)))
+    for mcp in src.mcp:
+        via = "its own agent" if mcp.agent is None else "headless agent"
+        rows.append(
+            (
+                "mcp",
+                mcp.name,
+                f"{via} (MCP server '{mcp.server.name}')",
+                f"{len(mcp.requests)} request(s), every {mcp.refresh_hours:g} h  "
+                "(workctx mcp status)",
+            )
+        )
     return rows
 
 
@@ -809,6 +820,15 @@ def auth_relogin(
 auth.add_command(auth_relogin, name="login")
 
 
+def _register_mcp() -> None:
+    from workctx.mcp.cli import mcp_group
+
+    main.add_command(mcp_group)
+
+
+_register_mcp()
+
+
 @main.command("install-schedule")
 @click.option("--config", "-c", type=str, default=None, help=CONFIG_HELP)
 def install_schedule(config: str | None) -> None:
@@ -872,6 +892,56 @@ def daemon(config: str | None) -> None:
     run_daemon(config_path)
 
 
+def _schedule_phrase(cfg: object) -> str:
+    sched = cfg.schedule  # type: ignore[attr-defined]
+    n = sched.syncs_per_day
+    base = "daily" if n == 1 else f"{n} times a day (every ~{sched.interval_hours:.1f} h)"
+    if sched.active_hours:
+        base += f", between {sched.active_hours.replace('-', ' and ')}"
+    return base
+
+
+@main.command("schedule")
+@click.option("--config", "-c", type=str, default=None, help=CONFIG_HELP)
+@click.option("--per-day", type=click.IntRange(1, 48), default=None, help="Syncs per day (1-48).")
+@click.option("--active-hours", type=str, default=None, help="Local window, e.g. 07:00-20:00.")
+@click.option("--all-day", is_flag=True, help="Remove the active-hours window.")
+@click.option("--interactive", "-i", is_flag=True, help="Ask what to change.")
+def schedule_cmd(
+    config: str | None,
+    per_day: int | None,
+    active_hours: str | None,
+    all_day: bool,
+    interactive: bool,
+) -> None:
+    """Show or change how often the daemon syncs (edits only the schedule block)."""
+    from workctx.config import load_config
+    from workctx.init_config import prompt_schedule, set_schedule_in_file
+
+    path = _find_config(config)
+    if interactive:
+        chosen = prompt_schedule()
+        per_day = chosen["syncs_per_day"]
+        active_hours = chosen.get("active_hours")
+        all_day = active_hours is None
+    changing = per_day is not None or active_hours is not None or all_day
+    if changing:
+        try:
+            set_schedule_in_file(
+                path, syncs_per_day=per_day, active_hours=active_hours, clear_active_hours=all_day
+            )
+        except Exception as exc:
+            console.print(f"[red]Not changed: {exc}[/red]")
+            sys.exit(1)
+    cfg = load_config(path)
+    console.print(f"Sync schedule: {_schedule_phrase(cfg)}  ({path})")
+    if changing:
+        console.print(
+            "[yellow]Restart the daemon to apply:[/yellow] workctx install-service "
+            f"--config {path}"
+        )
+
+
 @main.command("install-service")
 @click.option("--config", "-c", type=str, default=None, help=CONFIG_HELP)
 def install_service_cmd(config: str | None) -> None:
@@ -883,8 +953,11 @@ def install_service_cmd(config: str | None) -> None:
     config_path = _find_config(config)
     result = install_service(cfg, config_path)
     console.print(f"[green]Service installed: {result}[/green]")
-    console.print("The daemon will start automatically on login and sync daily.")
-    console.print("Telegram commands: /sync, /status, /help")
+    console.print(
+        "The daemon will start automatically on login and sync "
+        f"{_schedule_phrase(cfg)}."
+    )
+    console.print("Telegram commands: /sync, /status, /mcp, /help")
 
 
 @main.command("remove-service")

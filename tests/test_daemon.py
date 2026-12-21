@@ -18,6 +18,8 @@ def _make_daemon() -> Daemon:
     config.state_dir.mkdir = MagicMock()
     config.sources.sharepoint = []
     config.notifications.telegram.enabled = False
+    config.schedule.interval_hours = 24.0  # once a day, no active-hours window
+    config.schedule.in_active_hours.return_value = True
     return Daemon(config, "/tmp/test.yaml")
 
 

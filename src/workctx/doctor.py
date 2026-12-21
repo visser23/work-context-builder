@@ -177,6 +177,11 @@ def run_doctor(config_path: Path, *, verbose: bool = False) -> bool:
         console.print(f"\n  Slack: {slack.name}")
         _check_slack(config, slack, ok, fail, warn)
 
+    if config.sources.mcp:
+        console.print()
+        console.print("[bold]MCP sources[/bold]")
+        _check_mcp_sources(config, config_path, ok, fail, warn)
+
     console.print()
     console.print("[bold]Notifications[/bold]")
     if config.notifications.telegram.enabled:
@@ -195,6 +200,10 @@ def run_doctor(config_path: Path, *, verbose: bool = False) -> bool:
 
     if config.notifications.macos.enabled:
         ok("macOS notifications enabled")
+
+    console.print()
+    console.print("[bold]Sync frequency[/bold]")
+    _check_schedule(config, ok, warn)
 
     console.print()
     console.print("[bold]Scheduler[/bold]")
@@ -222,6 +231,82 @@ def run_doctor(config_path: Path, *, verbose: bool = False) -> bool:
         )
 
     return checks_failed == 0
+
+
+def _check_schedule(config, ok, warn) -> None:
+    """Describe the daemon's sync cadence and flag settings that cannot work as intended."""
+    sched = config.schedule
+    window = f", only between {sched.active_hours}" if sched.active_hours else ""
+    ok(f"{sched.syncs_per_day} sync(s) a day — about every {sched.interval_hours:.1f} h{window}")
+    if sched.syncs_per_day > 12:
+        warn("More than 12 syncs a day is rarely useful and costs API quota on every source")
+    if sched.active_hours and sched.interval_hours < 0.5:
+        warn("The active window is too short for this many syncs; they will bunch up")
+
+
+def _check_mcp_sources(config, config_path: Path, ok, fail, warn) -> None:
+    """Validate the MCP bridge: workspace, tools the agent may call, budgets, agent command."""
+    import os
+    import shutil
+
+    from workctx.config import looks_like_write_tool
+    from workctx.mcp.workspace import McpWorkspace
+
+    ws = McpWorkspace(config, config_path)
+    root = ws.root
+    probe = root if root.exists() else root.parent
+    while not probe.exists() and probe != probe.parent:
+        probe = probe.parent
+    if os.access(probe, os.W_OK):
+        ok(f"Workspace writable: {root}")
+    else:
+        fail(f"Workspace not writable: {root}")
+
+    for src in config.sources.mcp:
+        console.print(f"\n  MCP: {src.name} (server '{src.server.name}')")
+        ok(f"{len(src.requests)} request(s), refresh every {src.refresh_hours} h")
+        if src.server.allowed_tools:
+            ok(f"Allowed tools: {', '.join(src.server.allowed_tools)}")
+        else:
+            warn(
+                "No allowed_tools list: the agent will be told to use read-only tools only, but "
+                "an explicit list is safer"
+            )
+        for tool in src.server.allowed_tools:
+            if looks_like_write_tool(tool):
+                fail(f"Tool '{tool}' looks like it modifies data; MCP sources are read-only")
+        if src.server.budget_per_day is None and src.server.budget_per_month is None:
+            warn("No budget_per_day/budget_per_month set; per-request tool-call caps still apply")
+        else:
+            ok(
+                f"Budget: {src.server.budget_per_day or '-'} calls/day, "
+                f"{src.server.budget_per_month or '-'} calls/month"
+            )
+        for req in src.requests:
+            per_day = 24 / src.refresh_for(req)
+            worst = per_day * req.max_tool_calls
+            if src.server.budget_per_day and worst > src.server.budget_per_day:
+                warn(
+                    f"'{req.id}' could use ~{worst:.0f} calls/day at its cap, over the "
+                    f"{src.server.budget_per_day}/day budget; it will be held back when exhausted"
+                )
+        if src.agent is None:
+            ok("No headless agent configured: requests wait for you or your IDE agent")
+        else:
+            exe = src.agent.command[0]
+            found = exe if os.path.isabs(exe) and os.access(exe, os.X_OK) else shutil.which(exe)
+            if found and os.path.isabs(exe):
+                ok(f"Agent command found: {found}")
+            elif found:
+                warn(
+                    f"Agent '{exe}' is on this shell's PATH ({found}) but the daemon's PATH is "
+                    "minimal; use the absolute path in agent.command"
+                )
+            else:
+                fail(f"Agent command not found: {exe}")
+        pending = [r for r in ws.pending() if r[0].name == src.name]
+        if pending:
+            warn(f"{len(pending)} request(s) waiting for an agent: {ws.cli('requests')}")
 
 
 def _check_jira_connection(jira_config, secret: str, ok, fail, warn) -> None:

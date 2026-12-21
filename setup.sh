@@ -122,6 +122,16 @@ else
     ok "Config created: $CONFIG_FILE"
 fi
 
+# ── 5b. Sync frequency ────────────────────────────────────────────
+
+step "Sync frequency"
+uv run workctx schedule --config "$CONFIG_FILE" || true
+echo "  The daemon syncs opportunistically. Each sync costs API calls on every"
+echo "  source, so pick what you need: 1 (daily) is the default; 4-5 suits a live project."
+if ask "Change how many times a day the daemon syncs?"; then
+    uv run workctx schedule --config "$CONFIG_FILE" --interactive
+fi
+
 # ── 6. Doctor ─────────────────────────────────────────────────────
 
 step "Validating setup"
@@ -143,8 +153,9 @@ fi
 # ── 8. Background service ─────────────────────────────────────────
 
 step "Background daemon"
-echo "  The daemon runs in the background, syncing daily and"
-echo "  accepting Telegram commands (/sync, /status, /help)."
+echo "  The daemon runs in the background, syncing on the schedule above,"
+echo "  servicing MCP requests, and accepting Telegram commands"
+echo "  (/sync, /status, /mcp, /help)."
 if ask "Install the background daemon service?"; then
     uv run workctx install-service --config "$CONFIG_FILE"
     ok "Daemon service installed"

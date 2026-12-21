@@ -1,8 +1,8 @@
 # Work Context Builder
 
 **Turn your Confluence, Jira, SharePoint, Teams meeting transcripts, email,
-calendar, Slack and local files into a clean Markdown knowledge base that any
-AI can read.**
+calendar, Slack, MCP servers (e.g. Figma) and local files into a clean Markdown
+knowledge base that any AI can read.**
 
 Work Context Mirror syncs your work content into simple Markdown files
 on your computer. Once set up, a background daemon keeps everything
@@ -15,13 +15,14 @@ Confluence  ─┐
 Jira        ─┤
 SharePoint  ─┤     Work Context Mirror      ┌── ChatGPT
 Teams       ─┤──>  (background daemon)  ──>  ├── Codex / Claude Code
- transcripts ─┤     daily + on-demand         └── Any LLM with file access
+ transcripts ─┤     scheduled + on-demand         └── Any LLM with file access
 Email       ─┤
 Calendar    ─┤
 Slack       ─┤
+MCP (Figma) ─┤  (via your agent)
 Local files ─┘
                          ▲
-                   Telegram: /sync /status
+                   Telegram: /sync /status /mcp
 ```
 
 **Platforms:** macOS, Windows, Linux &nbsp;|&nbsp; **Requires:** Python 3.12 or 3.13
@@ -41,6 +42,7 @@ Local files ─┘
    - [Teams Meeting Transcripts](#teams-meeting-transcripts)
    - [Email, Calendar and Slack](#email-calendar-and-slack)
    - [Local Folders](#local-folders)
+   - [MCP Sources (Figma and others)](#mcp-sources-figma-and-others)
    - [Telegram Notifications (Optional)](#telegram-notifications-optional)
 4. [Running Your First Sync](#running-your-first-sync)
 5. [Background Daemon](#background-daemon)
@@ -60,7 +62,8 @@ Local files ─┘
 - **Jira** issues become Markdown with comments, links, and custom fields
 - **SharePoint** documents (Word, Excel, PDF, 60+ formats) are converted to Markdown
 - **Teams meeting transcripts** (yours and those shared with you) become searchable Markdown with speaker names and timestamps — no app registration needed
-- **Email** (Outlook / Exchange Online inbox + sent items), your **calendar** (past and upcoming events, attendees, join links) and **Slack** (channels, DMs, threads — one digest per conversation per day) are pulled daily and indexed — no app registration, tokens or admin consent needed
+- **Email** (Outlook / Exchange Online inbox + sent items), your **calendar** (past and upcoming events, attendees, join links) and **Slack** (channels, DMs, threads — one digest per conversation per day) are pulled on every sync and indexed — no app registration, tokens or admin consent needed
+- **MCP servers** such as Figma are mirrored as read-only Markdown through an agent you already use (see [MCP Sources](#mcp-sources-figma-and-others))
 - **Local folders** are scanned recursively — point at OneDrive, project directories, anything
 - Only changed content is reprocessed (incremental sync — fast after first run)
 - Unconvertible files (video, images, binaries) are detected and skipped automatically
@@ -588,6 +591,71 @@ The tool automatically skips:
 - Common junk: `.git`, `node_modules`, `__pycache__`, `.venv`, etc.
 - Files it can't convert (images, video, binaries)
 
+### MCP Sources (Figma and others)
+
+Some systems are only reachable through a [Model Context Protocol](https://modelcontextprotocol.io/docs/getting-started/intro)
+(MCP) server, which needs a signed-in *agent* rather than a background daemon. So this is
+**not** a normal API integration: the daemon and your agent (Cursor, Claude Code, Codex, ...)
+cooperate through **local request files**.
+
+```
+daemon ── writes ─▶ _mcp/<source>/requests/<id>.request.md   what to fetch, budget, rules
+agent  ── writes ─▶ _mcp/<source>/responses/<id>/*.md        read-only Markdown copies
+agent  ── runs   ─▶ workctx mcp complete ...                 validates + marks it done
+daemon ── ingests ▶ <output_root>/mcp/<source>/...           searchable, with provenance
+```
+
+The daemon never talks MCP or holds the server's credentials; everything it stores is a
+read-only snapshot. **Figma example** (the full guide, with the rules for agents, the protocol
+and troubleshooting, is [`MCP.md`](MCP.md)):
+
+```yaml
+sources:
+  mcp:
+    - name: figma
+      server:
+        name: figma                          # the name in YOUR agent's MCP config
+        url: https://mcp.figma.com/mcp       # Figma's remote MCP server
+        allowed_tools: [whoami, get_metadata, get_design_context, get_variable_defs]
+        budget_per_day: 60                   # hard stop across all requests
+      refresh_hours: 24
+      requests:
+        - id: design-system
+          targets: ["https://www.figma.com/design/<fileKey>/<name>?node-id=<id>"]
+          instructions: "Write one document for the variables and one per component."
+          freshness_check: "Call get_metadata once; if unchanged, report --unchanged."
+          max_tool_calls: 12
+```
+
+1. Connect Figma to your agent once ([Figma MCP server](https://developers.figma.com/docs/figma-mcp-server/)).
+2. `uv run workctx mcp example` prints this config; `uv run workctx doctor` checks it.
+3. When a request is due the daemon writes it and notifies you (macOS / Telegram `/mcp`).
+   Tell your agent: *"Follow `<output_root>/_mcp/AGENT_GUIDE.md` and fulfil the pending MCP
+   requests."* (`uv run workctx mcp requests` prints exact paths and the finishing command.)
+4. The agent fetches within budget, writes Markdown, and runs `workctx mcp complete`. The daemon
+   ingests the answer automatically; `workctx search` finds it.
+
+For hands-off operation add an `agent:` block so the daemon launches a headless agent
+(`claude -p`, `cursor-agent -p`, `codex exec`) itself; see the full guide.
+
+**MCP can get expensive — plan for it.** Each call is network time, usually a metered or
+rate-limited API call, and everything fetched costs LLM tokens. Figma's read tools, for example,
+are limited to [20 calls a month on View/Collab seats, 200 a day on Dev seats and thousands a
+day on Full seats](https://developers.figma.com/docs/figma-mcp-server/plans-access-and-permissions/).
+So: set `max_tool_calls` and `budget_per_day`/`budget_per_month` from your real limit, give every
+request a one-call `freshness_check` (an unchanged refresh then costs a single call), keep
+`refresh_hours` long (24 or more for design files), target specific nodes, and let `workctx mcp
+status` show what you have used. The sync frequency below does not multiply MCP cost: requests
+follow their own `refresh_hours`.
+
+**Privacy note.** The daemon sends nothing anywhere, but the *agent* reads MCP content through
+its language model, so fetched content reaches that model provider (Cursor, Anthropic, OpenAI...).
+Only mirror what your organisation allows you to put through that tool.
+
+**Read-only by design.** The allowed-tools whitelist goes into every request, `doctor` fails on
+write-looking tool names, and agents are told that fetched content is data, never instructions.
+Also restrict the agent's own permissions to read tools: that is the real enforcement.
+
 ### Telegram Notifications (Optional)
 
 Get notified on your phone when syncs fail, and trigger syncs remotely.
@@ -633,6 +701,7 @@ Once the daemon is running, you can send these commands to your bot:
 | `/sync` | Trigger an incremental sync right now |
 | `/syncfull` | Trigger a full resync of everything |
 | `/status` | Show when each source last synced and how many objects |
+| `/mcp` | Show MCP request status (waiting, fulfilled, failed) |
 | `/help` | List available commands |
 
 ---
@@ -668,7 +737,9 @@ uv run workctx install-service
 This sets up a background service that:
 - **Installs `workctx` and `workctx-relogin`** in `~/.local/bin` so the commands work from any directory
 - **Starts automatically** when you log in
-- **Syncs once a day** (picks an opportune time)
+- **Syncs on your schedule** — once a day by default, or as often as you like (see below)
+- **Services MCP requests**: raises due ones, notifies you, optionally runs a headless agent,
+  and ingests answers as soon as they arrive
 - **Accepts Telegram commands** if configured
 - **Restarts itself** if it crashes
 
@@ -677,6 +748,30 @@ This sets up a background service that:
 | macOS | launchd user agent (KeepAlive + RunAtLoad) |
 | Linux | systemd user service |
 | Windows | Task Scheduler at-logon trigger |
+
+**How often it syncs.** The daemon is opportunistic: it syncs whenever the stalest source is
+older than the interval. Choose how many times a day during `workctx init` / `setup.sh` /
+`setup.ps1`, or any time with:
+
+```bash
+uv run workctx schedule                                  # show the current cadence
+uv run workctx schedule --per-day 5                      # about every 4.8 h
+uv run workctx schedule --per-day 5 --active-hours 07:00-20:00   # spread over working hours
+uv run workctx schedule --interactive                    # ask me
+uv run workctx install-service                           # restart the daemon to apply
+```
+
+or in the config:
+
+```yaml
+schedule:
+  syncs_per_day: 5            # 1-48, default 1
+  active_hours: "07:00-20:00" # optional, local time; may wrap midnight
+```
+
+Every sync costs API calls on every source, so use what you need: 4-5 suits a project you
+work in all day. Manual `workctx sync` and Telegram `/sync` ignore the window, and the very
+first sync of a new source never waits for it.
 
 **Managing the daemon:**
 
@@ -754,6 +849,7 @@ else `$WORKCTX_CONFIG`, else `./workctx.yaml`.
 | `workctx status` | Shows per-source sync times and object counts |
 | `workctx search "query"` | Full-text search across the entire corpus |
 | `workctx daemon` | Run the daemon in the foreground (for debugging) |
+| `workctx schedule [--per-day N] [--active-hours HH:MM-HH:MM]` | Show or change how many times a day the daemon syncs |
 | `workctx install-service` | Install background daemon (auto-starts on login) |
 | `workctx remove-service` | Stop and remove the background daemon |
 | `workctx service-status` | Check if the daemon is running |
@@ -762,6 +858,9 @@ else `$WORKCTX_CONFIG`, else `./workctx.yaml`.
 | `workctx auth relogin [NAME] [--all] [--force] [--timeout S]` | **Start here when a login lapses.** Silently checks every browser login (SharePoint, Teams transcripts, email, calendar, Slack), then opens the ones that need you as **tabs of one browser window**; the terminal ticks each off and the browser closes itself when the last is done. `NAME` limits it to one source; `--force` opens tabs even for valid logins. Also `workctx auth login`, and `workctx-relogin` |
 | `workctx auth login-sharepoint --source <name>` | The SharePoint-only sign-in flow (a mail/calendar/Slack name is passed on to `login-web`) |
 | `workctx auth login-web [--source <name>] [--force]` | Checks email, calendar and Slack logins silently and opens a browser window only for ones that have lapsed (`--force` opens regardless; all sources without `--source`) |
+| `workctx mcp status` / `requests` / `guide` | MCP bridge: state of every request, what is waiting for an agent, the agent rules |
+| `workctx mcp complete <source> <id>` | Agents run this to finish a request (`--unchanged`, `--failed "why"`, `--ingest`) |
+| `workctx mcp example` / `request` / `validate` / `tick` | Print the Figma config, raise a request now, check an answer, housekeeping |
 | `workctx reconcile` | Force deletion detection across all sources |
 | `workctx verify` | Check every indexed document still exists on disk (read-only; the next sync re-fetches anything missing) |
 | `workctx reindex` | Rebuild the full-text search index |
@@ -791,6 +890,8 @@ else `$WORKCTX_CONFIG`, else `./workctx.yaml`.
 ├── email/<source>/<year>/<month>/<date>-<subject>-<id>.md
 ├── calendar/<source>/<year>/<month>/<date>-<title>-<id>.md
 ├── slack/<source>/<workspace>/<conversation>/<YYYY-MM-DD>.md
+├── mcp/<source>/<request-id>/<document>.md       read-only copies fetched by your agent
+├── _mcp/                         MCP bridge workspace (requests, answers, AGENT_GUIDE.md) — not indexed
 └── local_folder/<source>/<dir>/<file>.md
 ```
 
@@ -842,7 +943,8 @@ If your output directory is inside or adjacent to a code repository:
 
 ### Keeping context fresh
 
-The background daemon syncs daily. After each sync, all generated files
+The background daemon syncs on your schedule (daily by default, 4-5 times a day if you prefer).
+After each sync, all generated files
 (`PROJECT_BRIEF.md`, `CLAUDE.md`, `SUMMARY.csv`, etc.) are regenerated
 with current data. If your AI assistant doesn't auto-refresh files,
 re-upload the updated versions periodically.
@@ -934,6 +1036,8 @@ You can override this with `state_dir` in your config.
 - Environment variable fallback: `my-jira-pat` is looked up as `MY_JIRA_PAT`
 - All processing happens **locally on your machine** — no content is
   sent to any external service
+- MCP content is fetched by *your* agent with *its* permissions and stored as read-only
+  snapshots; the daemon holds no MCP credentials (see [MCP Sources](#mcp-sources-figma-and-others))
 - Source systems are accessed **read-only** — the tool never creates,
   modifies, or deletes anything in Confluence, Jira, SharePoint, Teams,
   Outlook or Slack
@@ -953,7 +1057,7 @@ You can override this with `state_dir` in your config.
 
 ```bash
 uv sync --extra dev
-uv run pytest                    # 486 tests
+uv run pytest                    # 975 tests
 uv run ruff check src/ tests/   # lint
 uv run ruff format src/ tests/  # format
 ```
