@@ -3,6 +3,45 @@
 All notable changes to this project are documented here. The project follows
 [Semantic Versioning](https://semver.org/).
 
+## [1.9.0]
+
+### Added (Teams chats)
+- **New `teams_chat` source**: 1:1, group, meeting and channel chats as one Markdown digest per
+  chat per UTC day (`teams_chat/<source>/<kind>/<chat>-<id>/<YYYY-MM-DD>.md`), read through the
+  same browser session as Teams on the web (read-only `GET`s; credentials in memory only; https
+  to an allow-listed Teams host, no redirects, paging links must stay on that host).
+- **Kept up to date**: each sync lists your chats, reads only those with new activity and goes
+  back three days, so new messages, edits, deletions and reactions land in the day they belong
+  to. Unchanged chats are remembered (`teams_chat-<source>.json` in the state folder), so an idle
+  sync is a listing plus a handful of reads. Quoted replies, mentions, reactions, attachments and
+  call/recording events are rendered; membership noise is dropped unless `include_system_events`.
+- Options: `since_days`, `conversation_types`, `include_chats`, `exclude_chats`,
+  `include_system_events`, `max_conversations`. `workctx doctor`, `sources`, `auth relogin`,
+  `verify`, INDEX/CONTEXT/AGENTS/CLAUDE/CHATGPT documents all know about it.
+
+### Fixed (search index, found auditing it for agents)
+- **`workctx search HOTE-1570` returned nothing** (an unquoted hyphen is an FTS5 column filter).
+  Queries are now built from quoted terms, so keys, paths and symbols are safe; a query could
+  also skip quoting just because a word contained "or"/"and" ("workflow").
+- **Long questions found nothing** because every word had to match. If all words match nothing,
+  any word is tried, best first (filler words dropped). `"phrases"`, `prefix*` and upper-case
+  `AND`/`OR`/`NOT` work; `workctx search --type <source type>` narrows to one kind of source.
+- **Ranking**: title and issue-key matches outrank body mentions (bm25 column weights); the
+  snippet now comes from whichever column matched.
+- **Opening the index took ~23 s at 43k documents** (`COUNT(*)` on an FTS5 table is a full scan);
+  now instant, which speeds up every `search` and sync start.
+- **Search hits for files that no longer exist** are pruned at the start of each sync (with a
+  guard that refuses to act if most files look missing, e.g. an offline OneDrive folder).
+  `reindex` no longer indexes tooling folders (`.git`, `node_modules`, any dot-folder).
+- `workctx verify` reports search-index consistency.
+
+### Fixed (every sync re-crawled Slack, and the daemon kept repairing)
+- Rolling-window sources (mail, calendar, Slack, Teams chats, transcripts) hold documents older
+  than their window that cannot be rebuilt. If such a file was missing on disk the drift check
+  flagged it every run, which forced Slack into a full 365-day thread crawl each sync and made
+  the daemon start repair syncs every few hours. Documents outside a source's window are now
+  left alone and stale "missing" flags are cleared; `verify` agrees.
+
 ## [1.8.3]
 
 ### Fixed (Windows: every sync re-processed everything)

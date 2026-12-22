@@ -151,6 +151,21 @@ sources:
   #     # include_threads: true
 
   # ──────────────────────────────────────────────────────────
+  # Teams chats — 1:1, group, meeting and channel chats (one digest per chat per day)
+  # ──────────────────────────────────────────────────────────
+  # Uses the same browser session as Teams on the web; read-only, nothing is posted or marked read.
+  #
+  # teams_chat:
+  #   - name: "work-teams"
+  #     sharepoint_source: "my-sharepoint"     # or: profile: "my-profile"
+  #     # since_days: 30                       # 365 = a year
+  #     # conversation_types: ["direct", "group", "meeting", "channel"]
+  #     # include_chats: ["*planning*"]        # globs on the chat title
+  #     # exclude_chats: ["*social*"]
+  #     # include_system_events: false
+  #     # max_conversations: 1000
+
+  # ──────────────────────────────────────────────────────────
   # MCP servers (via an agent) — read-only copies of anything an MCP server exposes
   # ──────────────────────────────────────────────────────────
   # The daemon never talks to MCP itself. It writes a request file; an agent that already

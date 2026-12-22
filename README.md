@@ -62,7 +62,7 @@ Local files ─┘
 - **Jira** issues become Markdown with comments, links, and custom fields
 - **SharePoint** documents (Word, Excel, PDF, 60+ formats) are converted to Markdown
 - **Teams meeting transcripts** (yours and those shared with you) become searchable Markdown with speaker names and timestamps — no app registration needed
-- **Email** (Outlook / Exchange Online inbox + sent items), your **calendar** (past and upcoming events, attendees, join links) and **Slack** (channels, DMs, threads — one digest per conversation per day) are pulled on every sync and indexed — no app registration, tokens or admin consent needed
+- **Email** (Outlook / Exchange Online inbox + sent items), your **calendar** (past and upcoming events, attendees, join links) and **Slack** and **Teams chats** (channels, DMs, group and meeting chats, threads — one digest per conversation per day) are pulled on every sync and indexed — no app registration, tokens or admin consent needed
 - **MCP servers** such as Figma are mirrored as read-only Markdown through an agent you already use (see [MCP Sources](#mcp-sources-figma-and-others))
 - **Local folders** are scanned recursively — point at OneDrive, project directories, anything
 - Only changed content is reprocessed (incremental sync — fast after first run)
@@ -472,11 +472,11 @@ Consecutive lines from one speaker are merged into paragraphs.
 > it, and check your employer's information governance policy first. Cookies are only ever sent to
 > your own tenant's two SharePoint hosts.
 
-### Email, Calendar and Slack
+### Email, Calendar, Slack and Teams chats
 
 Pulls your day-to-day working context — what people wrote to you, what is in
-your diary, what was said in chat — into `email/`, `calendar/` and `slack/`
-folders, all full-text indexed like everything else. Like the transcripts
+your diary, what was said in chat — into `email/`, `calendar/`, `slack/` and
+`teams_chat/` folders, all full-text indexed like everything else. Like the transcripts
 source it **reuses the browser profile that already holds your single-sign-on
 session**, so there is no Azure app registration, no Slack app, no API token
 and no admin consent.
@@ -529,6 +529,16 @@ sources:
       # include_channels: ["team-*"]       # globs; default: all conversations you are in
       # exclude_channels: ["random", "*-alerts"]
       # include_threads: true
+
+  teams_chat:                              # Microsoft Teams: 1:1, group, meeting and channel chats
+    - name: work-teams
+      sharepoint_source: my-sharepoint     # or: profile: my-profile
+      # since_days: 30                     # rolling window; 365 = a year
+      # conversation_types: ["direct", "group", "meeting", "channel"]
+      # include_chats: ["*planning*"]      # globs on the chat title (names, meeting subject, channel)
+      # exclude_chats: ["*social*"]
+      # include_system_events: false       # "X joined", "topic changed" ...
+      # max_conversations: 1000            # safety cap per run, most recently active first
 ```
 
 **Output:**
@@ -537,6 +547,7 @@ sources:
 email/<source>/<YYYY>/<MM>/<date>-<subject>-<id>.md                one file per message
 calendar/<source>/<YYYY>/<MM>/<date>-<title>-<id>.md               one file per event
 slack/<source>/<workspace>/<conversation>-<id>/<YYYY-MM-DD>.md     one digest per day
+teams_chat/<source>/<direct|group|meeting|channel>/<chat>-<id>/<YYYY-MM-DD>.md   one digest per day
 ```
 
 Email files carry `sender`, `folder` and `participants` front matter and the
@@ -548,18 +559,37 @@ link. Slack digests carry `workspace`, `channel`, `message_count` and
 show what they reply to, and Enterprise Grid orgs work (each workspace you
 belong to is read separately).
 
+**Teams chats** cover every kind of chat in your Teams list: 1:1 chats (and your own
+notes), group chats, meeting chats (titled `Meeting: <subject>`) and channel posts. Each
+day's digest lists who said what with `[HH:MM]` times (UTC), quoted replies, `@mentions`,
+reactions, edits, attachments and a one-line summary of calls and recordings; deleted
+messages disappear. Front matter carries `conversation_type`, `channel` (the chat title),
+`participants` and `message_count`. **They stay up to date:** every sync lists your chats
+and re-reads only the ones with new activity, going back three days so edits, deletions and
+late reactions land in the day they belong to; a chat nothing has happened in since the last
+look costs one request (the position is remembered in `teams_chat-<source>.json` in the state
+folder, safe to delete). It uses the same web session as Teams in your browser, so it sees
+exactly what you see, never posts or marks anything as read, and the chat credentials stay in
+memory only. Chats older than `since_days` that are already in the corpus are kept.
+
+**Searching it:** `workctx search "HOTE-1570"` finds issue keys as well as words; every
+word must match (if nothing does, any word will, best first), with `"phrases"`, `prefix*`,
+upper-case `AND` / `OR` / `NOT`, and `--type teams_chat` (or `slack`, `jira`, `email` ...) to
+search one kind of source. Hits in a title or issue key rank above passing mentions.
+`workctx verify` also reports the health of the search index, and `workctx reindex` rebuilds it.
+
 **Window semantics:** these sources read a rolling window (`since_days` /
 `past_days`). Items that age out of the window stay in your corpus; items that
 are deleted or cancelled *inside* the window are removed at the next
 reconciliation. Slack history is a skim and is never deleted. Defaults are
 modest (mail 90 days, calendar 90 past/60 future, Slack 30 days): **to back-fill
 your history set a larger window** — e.g. `since_days: 3650` for mail or
-`since_days: 365` for Slack — and the first sync will import it all (a mailbox
+`since_days: 365` for Slack or Teams chats — and the first sync will import it all (a mailbox
 of ~13,000 messages takes roughly half an hour); later runs only fetch what is
 new. On Enterprise Grid, DMs and group DMs appear in every workspace; each is
 read once, from a single workspace folder.
 
-**Run only these:** `uv run workctx sync --source work-mail --source work-calendar --source work-slack`
+**Run only these:** `uv run workctx sync --source work-mail --source work-calendar --source work-slack --source work-teams`
 
 > **Privacy:** this is *your* mailbox, diary and DMs, so the corpus will
 > contain other people's private messages. Use `exclude_senders`,
@@ -855,7 +885,7 @@ else `$WORKCTX_CONFIG`, else `./workctx.yaml`.
 | `workctx service-status` | Check if the daemon is running |
 | `workctx auth set <ref>` | Store a secret (token, password, etc.) |
 | `workctx auth remove <ref>` | Delete a stored secret |
-| `workctx auth relogin [NAME] [--all] [--force] [--timeout S]` | **Start here when a login lapses.** Silently checks every browser login (SharePoint, Teams transcripts, email, calendar, Slack), then opens the ones that need you as **tabs of one browser window**; the terminal ticks each off and the browser closes itself when the last is done. `NAME` limits it to one source; `--force` opens tabs even for valid logins. Also `workctx auth login`, and `workctx-relogin` |
+| `workctx auth relogin [NAME] [--all] [--force] [--timeout S]` | **Start here when a login lapses.** Silently checks every browser login (SharePoint, Teams transcripts, email, calendar, Slack, Teams chats), then opens the ones that need you as **tabs of one browser window**; the terminal ticks each off and the browser closes itself when the last is done. `NAME` limits it to one source; `--force` opens tabs even for valid logins. Also `workctx auth login`, and `workctx-relogin` |
 | `workctx auth login-sharepoint --source <name>` | The SharePoint-only sign-in flow (a mail/calendar/Slack name is passed on to `login-web`) |
 | `workctx auth login-web [--source <name>] [--force]` | Checks email, calendar and Slack logins silently and opens a browser window only for ones that have lapsed (`--force` opens regardless; all sources without `--source`) |
 | `workctx mcp status` / `requests` / `guide` | MCP bridge: state of every request, what is waiting for an agent, the agent rules |
@@ -890,6 +920,7 @@ else `$WORKCTX_CONFIG`, else `./workctx.yaml`.
 ├── email/<source>/<year>/<month>/<date>-<subject>-<id>.md
 ├── calendar/<source>/<year>/<month>/<date>-<title>-<id>.md
 ├── slack/<source>/<workspace>/<conversation>/<YYYY-MM-DD>.md
+├── teams_chat/<source>/<kind>/<chat>/<YYYY-MM-DD>.md
 ├── mcp/<source>/<request-id>/<document>.md       read-only copies fetched by your agent
 ├── _mcp/                         MCP bridge workspace (requests, answers, AGENT_GUIDE.md) — not indexed
 └── local_folder/<source>/<dir>/<file>.md
@@ -1002,6 +1033,9 @@ to each source, and reports exactly what's wrong.
 | `Sync failed with unhandled exception` + `Resource deadlock avoided` / `os error 60` while writing `_meta/*` | OneDrive File Provider hiccup. Metadata writes now retry automatically; a run-level failure is reported as FAILED (and alerted) rather than "healthy" |
 | Teams transcripts sync finds nothing | Check the meeting was recorded **with transcription**, that `sharepoint_source` points at a logged-in browser-mode source, and run `uv run workctx doctor --verbose` (it probes both SharePoint hosts). Recordings in a departed colleague's locked OneDrive are skipped quietly (HTTP 423) |
 | Email / calendar / Slack: `No Outlook session` / `No Slack session` | The browser profile is signed out and silent SSO could not finish (password/MFA needed). Run `workctx auth relogin`, finish signing in, then sync again. (`Outlook rejected the browser session token … insufficient_claims` means Outlook revoked the cached token; the browser normally renews it by itself, and this error only appears if it could not.) (`Slack rejected the saved login (invalid_auth)` is the Slack equivalent.) To see which sources and logins are configured, run `workctx sources`. For Slack set `signin_url` to your workspace's own sign-in page (e.g. `https://my-org.enterprise.slack.com/`) so it can sign back in by itself |
+| Teams chats: `Teams session invalid` / no chats found | Run `workctx auth relogin` and sign in to Teams on the web with the same account; `workctx doctor` shows the chat service it reached. A chat that is missing may be older than `since_days`, hidden by `conversation_types` / `exclude_chats`, or beyond `max_conversations` |
+| A sync is slow or keeps re-reading old Slack / chat history | Fixed in 1.9.0: documents older than a rolling window (mail, calendar, Slack, Teams chats) that are missing on disk can never be rebuilt, so they are no longer treated as drift. Update, and the next sync clears the stale flags |
+| `workctx search HOTE-123` found nothing | Fixed in 1.9.0 (hyphenated keys were read as FTS syntax). Update; `workctx reindex` is not needed |
 | Slack shows a browser-not-supported page / nothing is found | Update Playwright's Chromium (`uv run playwright install chromium`). On Enterprise Grid make sure `client_url` is the URL you use in your browser; the org-level token cannot read messages, so the tool reads each workspace you belong to |
 | `Executable doesn't exist at .../ms-playwright/...` | Chromium was deleted (e.g. by a cache cleaner). It is re-installed automatically on the next refresh; or run `uv run playwright install chromium`. `uv run workctx doctor` shows the expected location |
 | `Playwright not installed` | Run `uv sync --extra playwright && uv run playwright install chromium` |
@@ -1041,9 +1075,9 @@ You can override this with `state_dir` in your config.
 - Source systems are accessed **read-only** — the tool never creates,
   modifies, or deletes anything in Confluence, Jira, SharePoint, Teams,
   Outlook or Slack
-- Email, calendar and Slack use the **session your browser already has**:
+- Email, calendar, Slack and Teams chats use the **session your browser already has**:
   short-lived tokens are read from the browser profile into memory for the
-  run, are sent only to your own Outlook / Slack host (https, no redirects),
+  run, are sent only to your own Outlook / Slack / Teams host (https, no redirects, host allow-list),
   and are never written to disk or logs
 - A log filter prevents secrets from appearing in log files
 

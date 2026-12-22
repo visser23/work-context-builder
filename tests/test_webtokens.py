@@ -554,9 +554,7 @@ def test_check_web_session_is_quick_and_bypasses_the_cache(monkeypatch):
 def test_web_login_step_picks_the_right_step_for_each_kind(monkeypatch):
     seen = {}
     monkeypatch.setattr(wt, "_outlook_step", lambda api_base, state: seen.setdefault("o", api_base))
-    monkeypatch.setattr(
-        wt, "_slack_interactive_step", lambda c, s, sso, state: (c, s, sso)
-    )
+    monkeypatch.setattr(wt, "_slack_interactive_step", lambda c, s, sso, state: (c, s, sso))
     monkeypatch.setattr(wt, "_slack_step", lambda sso, state: seen.setdefault("p", sso))
     assert (
         wt.web_login_step("outlook", "u", api_base="https://api.example/v2")
@@ -610,3 +608,245 @@ def test_without_signin_url_a_first_login_on_an_empty_profile_is_followed(monkey
     ctx._c = cookie("fresh")
     step(page, ctx)
     assert page.gotos == [CLIENT]
+
+
+# ------------------------------------------------------------------------ Teams chat
+
+SPACES = "https://api.spaces.skype.com"
+TEAMS_URL = "https://teams.microsoft.com/v2/"
+REAL_EXCHANGE = wt.exchange_teams_token
+
+
+def skype_jwt(skypeid="orgid:abc-123"):
+    import base64
+
+    payload = base64.urlsafe_b64encode(json.dumps({"skypeid": skypeid}).encode()).rstrip(b"=")
+    return f"h.{payload.decode()}.s"
+
+
+def authz_payload(chat="https://uk.ng.msg.teams.microsoft.com", token=None, ttl=80000):
+    return {
+        "tokens": {"skypeToken": token or skype_jwt(), "expiresIn": ttl, "tokenType": "SkypeToken"},
+        "regionGtms": {"chatService": chat},
+    }
+
+
+def spaces_entry(secret="spaces-tok", expires=NOW + 3600):
+    scopes = [f"{SPACES}/user_impersonation", f"{SPACES}/.default"]
+    return {"secret": secret, "target": " ".join(scopes), "expiresOn": str(expires)}
+
+
+def test_pick_teams_token_wants_the_spaces_audience_and_the_longest_life():
+    entries = [
+        spaces_entry("short", NOW + 1000),
+        spaces_entry("long", NOW + 5000),
+        spaces_entry("expired", NOW - 5),
+        entry("outlook-token", expires=NOW + 9000),
+        {"secret": "", "target": f"{SPACES}/x", "expiresOn": str(NOW + 9000)},
+    ]
+    picked = wt.pick_teams_token(entries, now=NOW)
+    assert picked is not None and picked.value == "long"
+    assert wt.pick_teams_token([entry("o")], now=NOW) is None
+
+
+def test_parse_teams_authz_builds_a_session_and_reads_our_own_id():
+    session = wt.parse_teams_authz(authz_payload(), now=NOW)
+    assert session is not None
+    assert session.chat_service == "https://uk.ng.msg.teams.microsoft.com"
+    assert session.my_id == "8:orgid:abc-123"
+    assert session.expires_at == NOW + 80000
+    assert session.headers["Authentication"].startswith("skypetoken=h.")
+    assert session.valid_for(60, now=NOW) and not session.valid_for(90000, now=NOW)
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        None,
+        {},
+        {"tokens": {}, "regionGtms": {"chatService": "https://uk.ng.msg.teams.microsoft.com"}},
+        {"tokens": {"skypeToken": "t"}, "regionGtms": {}},
+        authz_payload(chat="http://uk.ng.msg.teams.microsoft.com"),  # not https
+        authz_payload(chat="https://evil.example.com"),  # not a Teams host
+        authz_payload(chat="https://teams.microsoft.com.evil.io"),
+    ],
+)
+def test_parse_teams_authz_rejects_unusable_or_untrusted_payloads(payload):
+    assert wt.parse_teams_authz(payload, now=NOW) is None
+
+
+def test_trusted_teams_hosts():
+    for url in (
+        "https://teams.microsoft.com/v2/",
+        "https://uk.ng.msg.teams.microsoft.com",
+        "https://teams.microsoft.us/",
+        "https://teams.cloud.microsoft/",
+    ):
+        assert wt.is_trusted_teams_url(url), url
+    for url in (
+        "http://teams.microsoft.com/",
+        "https://teams.microsoft.com.evil.io/",
+        "https://evilteams.microsoft.com.example.net/",
+        "https://user@teams.microsoft.com/",
+        "https://example.com/",
+        "",
+    ):
+        assert not wt.is_trusted_teams_url(url), url
+
+
+def test_session_repr_never_leaks_the_token():
+    session = wt.parse_teams_authz(authz_payload(token="SECRET-SKYPE"), now=NOW)
+    assert "SECRET-SKYPE" not in repr(session)
+
+
+class PostResp:
+    def __init__(self, status, body=None):
+        self.status_code = status
+        self._body = body
+
+    def json(self):
+        if self._body is None:
+            raise ValueError("no json")
+        return self._body
+
+
+@pytest.mark.parametrize(
+    ("status", "accepted"),
+    [(200, True), (401, False), (403, False), (302, False), (429, None), (503, None)],
+)
+def test_exchange_teams_token_classification(monkeypatch, status, accepted):
+    monkeypatch.setattr(wt.httpx, "post", lambda *a, **k: PostResp(status, authz_payload()))
+    session, ok = REAL_EXCHANGE("secret")
+    assert ok is accepted
+    assert (session is not None) is bool(accepted)
+
+
+def test_exchange_teams_token_garbled_body_is_inconclusive(monkeypatch):
+    monkeypatch.setattr(wt.httpx, "post", lambda *a, **k: PostResp(200, None))
+    assert REAL_EXCHANGE("secret") == (None, None)
+    monkeypatch.setattr(wt.httpx, "post", lambda *a, **k: PostResp(200, {"tokens": {}}))
+    assert REAL_EXCHANGE("secret") == (None, None)
+
+
+def test_exchange_teams_token_network_error_is_inconclusive(monkeypatch):
+    def boom(*a, **k):
+        raise wt.httpx.ConnectError("down")
+
+    monkeypatch.setattr(wt.httpx, "post", boom)
+    assert REAL_EXCHANGE("secret") == (None, None)
+
+
+def test_exchange_teams_token_goes_only_to_trusted_https_hosts(monkeypatch):
+    sent = []
+    monkeypatch.setattr(
+        wt.httpx, "post", lambda url, **k: sent.append(url) or PostResp(200, authz_payload())
+    )
+    for bad in ("http://teams.microsoft.com/v2/", "https://evil.example.com/v2/"):
+        assert REAL_EXCHANGE("secret", bad) == (None, None)
+    assert sent == []
+    REAL_EXCHANGE("secret", TEAMS_URL)
+    assert sent == ["https://teams.microsoft.com/api/authsvc/v1.0/authz"]
+
+
+def test_exchange_sends_the_token_as_bearer_and_never_follows_redirects(monkeypatch):
+    seen = {}
+
+    def fake(url, **kwargs):
+        seen.update(kwargs)
+        return PostResp(200, authz_payload())
+
+    monkeypatch.setattr(wt.httpx, "post", fake)
+    REAL_EXCHANGE("secret")
+    assert seen["headers"]["Authorization"] == "Bearer secret"
+    assert seen["follow_redirects"] is False
+
+
+def test_teams_step_skips_refused_tokens_and_returns_an_accepted_session(monkeypatch):
+    session = wt.parse_teams_authz(authz_payload(), now=NOW)
+    answers = {"bad": (None, False), "good": (session, True)}
+    monkeypatch.setattr(wt, "exchange_teams_token", lambda token, url=TEAMS_URL: answers[token])
+    state = {"rejected": False}
+    step = wt._teams_step(TEAMS_URL, state)
+    monkeypatch.setattr(wt.time, "time", lambda: NOW)
+    assert step(FakePage(msal=[spaces_entry("bad", NOW + 9000)]), None) is None
+    assert state["rejected"] is True and "bad" in wt._teams_rejected
+    both = FakePage(msal=[spaces_entry("bad", NOW + 9000), spaces_entry("good", NOW + 100000)])
+    assert step(both, None) is session
+    # The refused token is never offered again; with only it left there is nothing to use.
+    assert step(FakePage(msal=[spaces_entry("bad", NOW + 9000)]), None) is None
+
+
+def test_an_inconclusive_exchange_keeps_the_token_for_the_next_poll(monkeypatch):
+    monkeypatch.setattr(wt, "exchange_teams_token", lambda token, url=TEAMS_URL: (None, None))
+    monkeypatch.setattr(wt.time, "time", lambda: NOW)
+    step = wt._teams_step(TEAMS_URL, {"rejected": False})
+    assert step(FakePage(msal=[spaces_entry("t", NOW + 9000)]), None) is None
+    assert not wt._teams_rejected
+
+
+def test_get_teams_session_caches_and_force_refreshes(monkeypatch):
+    calls = []
+    session = wt.TeamsSession(
+        "t", "https://uk.ng.msg.teams.microsoft.com", NOW + 80000, "8:orgid:x"
+    )
+
+    def fake_run(profile, url, step, **kwargs):
+        calls.append((profile, url))
+        return session
+
+    monkeypatch.setattr(wt, "_run_in_browser", fake_run)
+    monkeypatch.setattr(wt.time, "time", lambda: NOW)
+    first = wt.get_teams_session("prof")
+    assert wt.get_teams_session("prof") is first and len(calls) == 1
+    wt.get_teams_session("prof", force=True)
+    assert len(calls) == 2
+    wt.clear_teams_cache()
+    wt.get_teams_session("prof")
+    assert len(calls) == 3
+
+
+def test_an_expiring_cached_teams_session_is_renewed(monkeypatch):
+    calls = []
+    near_expiry = wt.TeamsSession("t", "https://uk.ng.msg.teams.microsoft.com", NOW + 100)
+    monkeypatch.setattr(wt, "_run_in_browser", lambda *a, **k: calls.append(1) or near_expiry)
+    monkeypatch.setattr(wt.time, "time", lambda: NOW)
+    wt.get_teams_session("prof")
+    wt.get_teams_session("prof")
+    assert len(calls) == 2  # five minutes' grace: this one is already too old to reuse
+
+
+def test_get_teams_session_failure_says_why(monkeypatch):
+    monkeypatch.setattr(wt, "_run_in_browser", lambda *a, **k: None)
+    with pytest.raises(wt.WebSessionExpiredError, match="No Teams session"):
+        wt.get_teams_session("prof", wait_seconds=0.0)
+    wt._teams_rejected.add("x")
+
+    def refused(profile, url, step, **kwargs):
+        step(FakePage(msal=[spaces_entry("y", NOW + 9000)]), None)  # state bookkeeping only
+        return None
+
+    monkeypatch.setattr(wt, "_run_in_browser", refused)
+    monkeypatch.setattr(wt, "exchange_teams_token", lambda token, url=TEAMS_URL: (None, False))
+    monkeypatch.setattr(wt.time, "time", lambda: NOW)
+    with pytest.raises(wt.WebSessionExpiredError, match="refused every token"):
+        wt.get_teams_session("prof2", wait_seconds=0.0)
+
+
+def test_check_web_session_and_login_step_cover_teams(monkeypatch):
+    session = wt.TeamsSession("t", "https://uk.ng.msg.teams.microsoft.com", NOW + 80000)
+    seen = {}
+
+    def fake_get(profile, url, **kwargs):
+        seen.update(kwargs, profile=profile, url=url)
+        return session
+
+    monkeypatch.setattr(wt, "get_teams_session", fake_get)
+    assert wt.check_web_session("p", TEAMS_URL, "teams") is True
+    assert seen["force"] is True and seen["wait_seconds"] <= 30
+
+    def expired(*a, **k):
+        raise wt.WebSessionExpiredError("nope")
+
+    monkeypatch.setattr(wt, "get_teams_session", expired)
+    assert wt.check_web_session("p", TEAMS_URL, "teams") is False
+    assert callable(wt.web_login_step("teams", TEAMS_URL))

@@ -213,6 +213,34 @@ class SlackSource(BrowserSessionSource):
     automatically when the session has lapsed)."""
 
 
+class TeamsChatSource(BrowserSessionSource):
+    """Microsoft Teams chat messages: 1:1 chats, group chats, meeting chats and channels.
+
+    One Markdown file per conversation per day, kept up to date as new messages (and
+    edits, deletions and reactions) arrive. Uses your browser session - the same one that
+    signs you in to Teams on the web - so it sees exactly what you see in Teams; nothing is
+    posted, and nothing is marked as read.
+    """
+
+    teams_url: str = "https://teams.microsoft.com/v2/"
+    """Teams on the web start page (used to sign in and to obtain the chat credentials)."""
+    since_days: int = Field(default=30, ge=1)
+    """How far back to read (use 365 for a year). Older digests already in the corpus are kept."""
+    conversation_types: list[Literal["direct", "group", "meeting", "channel"]] = Field(
+        default_factory=lambda: ["direct", "group", "meeting", "channel"]
+    )
+    """``direct`` 1:1 chats (and your own notes), ``group`` chats, ``meeting`` chats and
+    ``channel`` posts in teams you belong to."""
+    include_chats: list[str] = Field(default_factory=list)
+    """Case-insensitive globs on a conversation title (people's names, meeting subject or
+    channel). Empty = all."""
+    exclude_chats: list[str] = Field(default_factory=list)
+    include_system_events: bool = False
+    """Also record "X joined", "topic changed" and similar membership events."""
+    max_conversations: int = Field(default=1000, ge=1)
+    """Safety cap on conversations read per run (most recently active first)."""
+
+
 _SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$")
 _TOOL_NAME_RE = re.compile(r"^[A-Za-z0-9_.:/-]{1,100}$")
 
@@ -404,6 +432,7 @@ class SourcesConfig(BaseModel):
     mail: list[MailSource] = Field(default_factory=list)
     calendar: list[CalendarSource] = Field(default_factory=list)
     slack: list[SlackSource] = Field(default_factory=list)
+    teams_chat: list[TeamsChatSource] = Field(default_factory=list)
     mcp: list[McpSource] = Field(default_factory=list)
 
     def all_names(self) -> list[str]:
@@ -417,6 +446,7 @@ class SourcesConfig(BaseModel):
             self.mail,
             self.calendar,
             self.slack,
+            self.teams_chat,
             self.mcp,
         ]
         return [src.name for group in groups for src in group]
@@ -434,7 +464,13 @@ class SourcesConfig(BaseModel):
             seen.add(name)
 
         browser_sp = {sp.name for sp in self.sharepoint if sp.mode == "browser"}
-        browser_users: list[Any] = [*self.transcripts, *self.mail, *self.calendar, *self.slack]
+        browser_users: list[Any] = [
+            *self.transcripts,
+            *self.mail,
+            *self.calendar,
+            *self.slack,
+            *self.teams_chat,
+        ]
         for src in browser_users:
             if src.sharepoint_source and src.sharepoint_source not in browser_sp:
                 raise ValueError(

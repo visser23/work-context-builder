@@ -227,6 +227,7 @@ def run_sync(
 
         if not dry_run:
             _best_effort("prune twins", _prune_stale_twins, db, idx, output_root)
+            _best_effort("prune index", idx.prune_missing, output_root)
             _retry_stubs_after_converter_upgrade(config, db)
 
         migrated = _best_effort("long paths", _migrate_long_paths, db, idx, output_root)
@@ -398,6 +399,7 @@ def _build_sources(config: ProjectConfig) -> list[Source]:
     from workctx.sources.sharepoint import SharePointLocalSource
     from workctx.sources.sharepoint_web import SharePointWebSource
     from workctx.sources.slack import SlackAdapter
+    from workctx.sources.teams_chat import TeamsChatAdapter
     from workctx.sources.teams_transcripts import TeamsTranscriptSource
 
     sources: list[Source] = []
@@ -442,6 +444,15 @@ def _build_sources(config: ProjectConfig) -> list[Source]:
         sources.append(
             SlackAdapter(slack_config, sharepoint_sources=sp_by_name, max_workers=max_workers)
         )
+    for chat_config in config.sources.teams_chat:
+        sources.append(
+            TeamsChatAdapter(
+                chat_config,
+                sharepoint_sources=sp_by_name,
+                max_workers=max_workers,
+                state_dir=config.state_dir,
+            )
+        )
     if config.sources.mcp:
         mcp_workspace = McpWorkspace(config)
         for mcp_config in config.sources.mcp:
@@ -473,7 +484,14 @@ def _sync_source(
         # The state DB can outlive the files it describes (cloud folder reset, deletions).
         # Mark such documents so discovery below re-fetches them; sources that only look
         # at "what changed since the checkpoint" additionally need a full listing.
-        drifted = drift.repair_drift(source.name, db, output_root, dry_run=dry_run)
+        cutoff_fn = getattr(source, "retention_cutoff", None)
+        drifted = drift.repair_drift(
+            source.name,
+            db,
+            output_root,
+            dry_run=dry_run,
+            cutoff=cutoff_fn() if callable(cutoff_fn) else None,
+        )
         if drifted and source.refetch_needs_full:
             full = True
 

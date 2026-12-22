@@ -24,7 +24,7 @@ from pathlib import Path
 from typing import Any
 
 from workctx.config import ProjectConfig, load_config
-from workctx.drift import drift_report
+from workctx.drift import drift_report, retention_cutoffs
 from workctx.logging_config import generate_run_id, setup_logging
 from workctx.state import StateDB
 
@@ -363,8 +363,10 @@ class Daemon:
         lines = []
         for row in rows:
             when = row.settled_at.strftime("%d %b %H:%M") if row.settled_at else "never"
-            lines.append(f"  {row.source}/{row.request_id}: {row.state} (last answer {when}, "
-                         f"{row.documents} docs)")
+            lines.append(
+                f"  {row.source}/{row.request_id}: {row.state} (last answer {when}, "
+                f"{row.documents} docs)"
+            )
         return "MCP requests:\n" + "\n".join(lines)
 
     def _check_drift(self) -> None:
@@ -387,7 +389,9 @@ class Daemon:
         try:
             db = StateDB(self.config.state_dir / "state.sqlite")
             try:
-                report = drift_report(db, self.config.output_root_path)
+                report = drift_report(
+                    db, self.config.output_root_path, retention_cutoffs(self.config)
+                )
             finally:
                 db.close()
         except Exception:

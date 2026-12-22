@@ -19,6 +19,7 @@ class SourceType(enum.StrEnum):
     EMAIL = "email"
     CALENDAR = "calendar"
     SLACK = "slack"
+    TEAMS_CHAT = "teams_chat"
     MCP = "mcp"
 
 
@@ -121,6 +122,7 @@ class FrontMatter(BaseModel):
     organizer: str | None = None
     workspace: str | None = None
     channel: str | None = None
+    conversation_type: str | None = None
     message_count: int | None = None
     # MCP-delivered content (only set for ``mcp`` sources)
     mcp_request: str | None = None

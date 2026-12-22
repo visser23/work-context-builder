@@ -11,6 +11,9 @@ we read the credentials the web apps themselves use:
 * **Slack** keeps a per-workspace ``xoxc-`` client token in ``localStorage``
   (``localConfig_v2``) and a ``d`` session cookie. Together they authorise the
   same Web API calls the Slack web client makes.
+* **Teams on the web** keeps an MSAL access token for ``api.spaces.skype.com``; the web
+  app itself swaps it at ``/api/authsvc/v1.0/authz`` for a Skype token plus the URL of
+  the chat service. We do the same swap and read chats exactly as the web client does.
 
 Credentials are held **in memory only** (never written to disk or the keychain by
 this module) and expire with the process. Every function that touches the browser
@@ -19,6 +22,7 @@ goes through :func:`_run_in_browser`, which tests replace with a fake.
 
 from __future__ import annotations
 
+import base64
 import contextlib
 import json
 import logging
@@ -102,6 +106,52 @@ class SlackSession:
         return f"d={value}"
 
 
+TEAMS_URL = "https://teams.microsoft.com/v2/"
+TEAMS_RESOURCE = "api.spaces.skype.com"
+# Hosts that may receive Teams credentials (commercial, GCC High/DoD and the new domains).
+_TEAMS_HOST_SUFFIXES = (
+    ".teams.microsoft.com",
+    ".teams.microsoft.us",
+    ".teams.cloud.microsoft",
+    ".skype.com",
+)
+_TEAMS_HOSTS = frozenset({"teams.microsoft.com", "teams.microsoft.us", "teams.cloud.microsoft"})
+
+
+def is_trusted_teams_host(host: str) -> bool:
+    """May Teams credentials be sent to ``host``? (Microsoft's Teams/Skype domains only.)"""
+    host = (host or "").lower()
+    return host in _TEAMS_HOSTS or host.endswith(_TEAMS_HOST_SUFFIXES)
+
+
+def is_trusted_teams_url(url: str) -> bool:
+    parsed = urlparse(url or "")
+    return (
+        parsed.scheme == "https"
+        and not parsed.username
+        and not parsed.password
+        and is_trusted_teams_host(parsed.hostname or "")
+    )
+
+
+@dataclass(frozen=True)
+class TeamsSession:
+    """What the Teams web client uses to read chats: a Skype token and the chat service URL."""
+
+    skype_token: str = field(repr=False)
+    chat_service: str
+    expires_at: float
+    my_id: str = ""
+    """Your Teams id (``8:orgid:<guid>``), taken from the token; empty if unreadable."""
+
+    def valid_for(self, seconds: float, now: float | None = None) -> bool:
+        return self.expires_at - (now if now is not None else time.time()) >= seconds
+
+    @property
+    def headers(self) -> dict[str, str]:
+        return {"Authentication": f"skypetoken={self.skype_token}", "Accept": "application/json"}
+
+
 # ---------------------------------------------------------------------- parsing
 
 
@@ -138,6 +188,67 @@ def pick_outlook_token(
         if best is None or candidate.expires_at > best.expires_at:
             best = candidate
     return best
+
+
+def pick_teams_token(
+    entries: list[dict[str, Any]],
+    *,
+    now: float | None = None,
+    min_ttl: float = MIN_TOKEN_TTL_SECONDS,
+) -> WebToken | None:
+    """The longest-lived usable ``api.spaces.skype.com`` access token in the MSAL cache."""
+    current = now if now is not None else time.time()
+    best: WebToken | None = None
+    for entry in entries:
+        secret = entry.get("secret")
+        target = str(entry.get("target") or "").lower()
+        try:
+            expires = float(entry.get("expiresOn") or "nan")
+        except (TypeError, ValueError):
+            continue
+        if not secret or TEAMS_RESOURCE not in target:
+            continue
+        candidate = WebToken(str(secret), expires)
+        if not candidate.valid_for(min_ttl, current):
+            continue
+        if best is None or candidate.expires_at > best.expires_at:
+            best = candidate
+    return best
+
+
+def _jwt_claims(token: str) -> dict[str, Any]:
+    """Claims of a JWT, *unverified* (only used to read our own id out of our own token)."""
+    try:
+        payload = token.split(".")[1]
+        payload += "=" * (-len(payload) % 4)
+        claims = json.loads(base64.urlsafe_b64decode(payload.encode("ascii")))
+    except (IndexError, ValueError, UnicodeError):
+        return {}
+    return claims if isinstance(claims, dict) else {}
+
+
+def parse_teams_authz(payload: Any, *, now: float | None = None) -> TeamsSession | None:
+    """A :class:`TeamsSession` from the ``authz`` response, or ``None`` if it is unusable."""
+    if not isinstance(payload, dict):
+        return None
+    tokens = payload.get("tokens")
+    skype = tokens.get("skypeToken") if isinstance(tokens, dict) else None
+    gtms = payload.get("regionGtms")
+    chat = gtms.get("chatService") if isinstance(gtms, dict) else None
+    if not (isinstance(skype, str) and skype and isinstance(chat, str)):
+        return None
+    chat = chat.rstrip("/")
+    if not is_trusted_teams_url(chat):
+        logger.warning("Teams returned an unexpected chat service URL; ignoring it")
+        return None
+    try:
+        ttl = float(tokens.get("expiresIn") or 3600)
+    except (TypeError, ValueError):
+        ttl = 3600.0
+    current = now if now is not None else time.time()
+    skype_id = str(_jwt_claims(skype).get("skypeid") or "")
+    my_id = skype_id if skype_id.startswith("8:") else (f"8:{skype_id}" if skype_id else "")
+    return TeamsSession(skype, chat, current + ttl, my_id)
 
 
 def parse_slack_local_config(raw: str | None) -> list[SlackTeam]:
@@ -224,6 +335,9 @@ _outlook_cache: dict[str, WebToken] = {}
 # evaluation; re-reading it from the browser cache must never hand it back again.
 _outlook_rejected: set[str] = set()
 _slack_cache: dict[tuple[str, str], SlackSession] = {}
+_teams_cache: dict[tuple[str, str], TeamsSession] = {}
+# MSAL access tokens Teams refused to exchange (revoked/blocked by conditional access).
+_teams_rejected: set[str] = set()
 
 
 def clear_caches() -> None:
@@ -232,6 +346,14 @@ def clear_caches() -> None:
         _outlook_cache.clear()
         _outlook_rejected.clear()
         _slack_cache.clear()
+        _teams_cache.clear()
+        _teams_rejected.clear()
+
+
+def clear_teams_cache() -> None:
+    """Forget cached Teams sessions (after the chat service refuses a Skype token)."""
+    with _lock:
+        _teams_cache.clear()
 
 
 def clear_slack_cache() -> None:
@@ -657,6 +779,112 @@ def _slack_interactive_step(
     return step
 
 
+_TEAMS_AUTHZ_PATH = "/api/authsvc/v1.0/authz"
+
+
+def exchange_teams_token(
+    access_token: str, teams_url: str = TEAMS_URL
+) -> tuple[TeamsSession | None, bool | None]:
+    """Swap an MSAL ``api.spaces.skype.com`` token for a :class:`TeamsSession`.
+
+    Returns ``(session, accepted)``: ``accepted`` is ``True`` (session returned), ``False``
+    (Teams refused the token: 401/403/redirect to sign-in) or ``None`` (inconclusive:
+    throttling, server error, network - never costs a working token). The token is only
+    ever sent to a trusted Teams ``https`` host and is never logged.
+    """
+    parsed = urlparse(teams_url)
+    host = (parsed.hostname or "").lower()
+    if not is_trusted_teams_url(teams_url):
+        return None, None
+    try:
+        resp = httpx.post(
+            f"https://{host}{_TEAMS_AUTHZ_PATH}",
+            headers={"Authorization": f"Bearer {access_token}", "Accept": "application/json"},
+            content=b"",
+            follow_redirects=False,
+            timeout=_PROBE_TIMEOUT_SECONDS,
+        )
+    except httpx.HTTPError as exc:
+        logger.debug("Teams token exchange inconclusive: %s", type(exc).__name__)
+        return None, None
+    if resp.status_code in (301, 302, 303, 307, 308, 401, 403):
+        logger.info("Teams refused a browser-cached token (HTTP %d)", resp.status_code)
+        return None, False
+    if resp.status_code != 200:
+        return None, None
+    try:
+        session = parse_teams_authz(resp.json())
+    except ValueError:
+        return None, None
+    return session, (True if session else None)
+
+
+def _teams_step(
+    teams_url: str, state: dict[str, bool]
+) -> Callable[[Any, Any], TeamsSession | None]:
+    """Poll step: a Teams session obtained from the best cached token Teams accepts."""
+
+    def step(page: Any, context: Any) -> TeamsSession | None:
+        entries = [
+            e for e in page.evaluate(_MSAL_JS) if str(e.get("secret") or "") not in _teams_rejected
+        ]
+        token = pick_teams_token(entries)
+        if token is None:
+            return None
+        session, accepted = exchange_teams_token(token.value, teams_url)
+        if accepted is False:
+            _teams_rejected.add(token.value)
+            state["rejected"] = True
+            return None
+        return session
+
+    return step
+
+
+def get_teams_session(
+    profile: str,
+    teams_url: str = TEAMS_URL,
+    *,
+    force: bool = False,
+    headless: bool = True,
+    wait_seconds: float = SSO_WAIT_SECONDS,
+) -> TeamsSession:
+    """Return the Teams chat session for the profile's signed-in user.
+
+    Cached in memory per profile until five minutes before the Skype token expires. Raises
+    :class:`WebSessionExpiredError` if the profile needs a human login.
+    """
+    key = (profile, teams_url)
+    with _lock:
+        cached = _teams_cache.get(key)
+        if cached and not force and cached.valid_for(MIN_TOKEN_TTL_SECONDS):
+            return cached
+        state = {"rejected": False}
+        started = time.monotonic()
+        session = _run_in_browser(
+            profile,
+            teams_url,
+            _teams_step(teams_url, state),
+            headless=headless,
+            wait_seconds=wait_seconds,
+        )
+        if session is None:
+            waited = time.monotonic() - started
+            why = (
+                "Teams refused every token in the browser profile and the web app could not "
+                "renew one"
+                if state["rejected"]
+                else "No Teams session"
+            )
+            raise WebSessionExpiredError(
+                f"{why} for browser profile '{profile}' after {waited:.0f}s "
+                f"(single sign-on needs a human login). Run: {relogin_command()}"
+            )
+        _teams_cache[key] = session
+        logger.info("Teams session acquired for profile %s", profile)
+        return session
+
+
 def web_login_step(
     kind: str,
     url: str,
@@ -667,12 +895,14 @@ def web_login_step(
 ) -> Callable[[Any, Any], Any]:
     """The poll step that says "this tab now holds a login the service accepts".
 
-    ``kind`` is ``"outlook"`` or ``"slack"`` (for Slack ``url`` is the client URL and
-    ``signin_url`` the workspace sign-in page). Used by the single sign-in window and by the
+    ``kind`` is ``"outlook"``, ``"teams"`` or ``"slack"`` (for Slack ``url`` is the client URL
+    and ``signin_url`` the workspace sign-in page). Used by the single sign-in window and by the
     multi-tab flow in :mod:`workctx.auth.multilogin`.
     """
     if kind == "outlook":
         return _outlook_step(api_base, {"rejected": False})
+    if kind == "teams":
+        return _teams_step(url, {"rejected": False})
     if kind == "slack":
         # Always the interactive step: after SSO the window sits on the workspace's own
         # page, where the tokens are never visible, with or without a signin_url.
@@ -736,6 +966,8 @@ def check_web_session(
             get_outlook_token(
                 profile, url, force=True, wait_seconds=wait_seconds, api_base=api_base
             )
+        elif kind == "teams":
+            get_teams_session(profile, url, force=True, wait_seconds=wait_seconds)
         elif kind == "slack":
             get_slack_session(
                 profile,

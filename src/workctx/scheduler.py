@@ -191,7 +191,8 @@ def _write_cli_launchers(program: list[str], config_path: Path) -> None:
     _write_wrapper(
         bin_dir / "workctx-relogin",
         header
-        + "# Sign back in wherever a login has lapsed (SharePoint, email, calendar, Slack)\n"
+        + "# Sign back in wherever a login has lapsed (SharePoint, email, calendar, Slack,\n"
+        + "# Teams chats)\n"
         + f'exec {exe} auth relogin --config "{config_path}" "$@"\n',
     )
     if str(bin_dir) not in os.environ.get("PATH", "").split(os.pathsep):

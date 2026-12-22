@@ -204,6 +204,15 @@ def _source_rows(cfg: Any) -> list[tuple[str, str, str, str]]:
                 f"{sl.client_url}  last {sl.since_days} days",
             )
         )
+    for tc in src.teams_chat:
+        rows.append(
+            (
+                "teams_chat",
+                tc.name,
+                f"browser profile {tc.profile_name(sp_by_name)}",
+                f"{tc.teams_url}  last {tc.since_days} days  ({', '.join(tc.conversation_types)})",
+            )
+        )
     for lf in src.local_folders:
         rows.append(("local", lf.name, "-", ", ".join(lf.paths)))
     for mcp in src.mcp:
@@ -290,8 +299,19 @@ def status(config: str | None) -> None:
 @click.argument("query")
 @click.option("--config", "-c", type=str, default=None, help=CONFIG_HELP)
 @click.option("--limit", "-n", type=int, default=10)
-def search(query: str, config: str | None, limit: int) -> None:
-    """Search the normalised corpus."""
+@click.option(
+    "--type",
+    "source_type",
+    type=str,
+    default=None,
+    help="Only this kind of source: jira, confluence, email, calendar, slack, teams_chat, ...",
+)
+def search(query: str, config: str | None, limit: int, source_type: str | None) -> None:
+    """Search the normalised corpus.
+
+    All words must match (if nothing does, any word will). Quote a "phrase", end a word with
+    * for a prefix, and use upper-case AND / OR / NOT. Issue keys such as HOTE-1570 just work.
+    """
     from workctx.config import load_config
     from workctx.indexing import SearchIndex
 
@@ -303,7 +323,7 @@ def search(query: str, config: str | None, limit: int) -> None:
 
     idx = SearchIndex(db_path)
     try:
-        results = idx.search(query, limit=limit)
+        results = idx.search(query, limit=limit, source_type=source_type)
         if not results:
             console.print("[yellow]No results found.[/yellow]")
             return
@@ -380,7 +400,7 @@ def verify(config: str | None) -> None:
     automatically; nothing is changed here.
     """
     from workctx.config import load_config
-    from workctx.drift import drift_report
+    from workctx.drift import drift_report, retention_cutoffs
     from workctx.state import StateDB
 
     cfg = load_config(_find_config(config))
@@ -390,9 +410,17 @@ def verify(config: str | None) -> None:
         return
     db = StateDB(db_path)
     try:
-        report = drift_report(db, cfg.output_root_path)
+        report = drift_report(db, cfg.output_root_path, retention_cutoffs(cfg))
     finally:
         db.close()
+
+    from workctx.indexing import SearchIndex
+
+    idx = SearchIndex(db_path)
+    try:
+        index_stats = idx.check()
+    finally:
+        idx.close()
 
     table = Table(title=f"Corpus check — {cfg.output_root_path}")
     table.add_column("Source")
@@ -404,6 +432,15 @@ def verify(config: str | None) -> None:
         table.add_row(name, str(total), str(total - missing), f"[{style}]{missing}[/{style}]")
     console.print(table)
 
+    console.print(
+        f"Search index: {index_stats['indexed']} documents, {index_stats['mapped']} mapped"
+        + (
+            f", [red]{index_stats['unmapped']} unmapped / {index_stats['dangling']} dangling[/red]"
+            " (run 'workctx reindex')"
+            if index_stats["unmapped"] or index_stats["dangling"]
+            else ""
+        )
+    )
     lost = sum(missing for _, missing in report.values())
     if lost:
         console.print(
@@ -493,10 +530,10 @@ def auth_remove(secret_ref: str) -> None:
 
 
 def _web_login_targets(cfg: Any, source: str | None) -> list[tuple[str, str, str, Any, str]]:
-    """Mail/calendar/Slack logins as ``(kind, profile, url, src, name)``.
+    """Mail/calendar/Slack/Teams logins as ``(kind, profile, url, src, name)``.
 
-    ``kind`` is ``"outlook"`` or ``"slack"``. Sources sharing a kind, profile and URL (mail and
-    calendar on one mailbox) appear once. ``source`` limits it to one source name.
+    ``kind`` is ``"outlook"``, ``"slack"`` or ``"teams"``. Sources sharing a kind, profile and
+    URL (mail and calendar on one mailbox) appear once. ``source`` limits it to one source name.
     """
     sp_by_name = {sp.name: sp for sp in cfg.sources.sharepoint}
     targets: list[tuple[str, str, str, Any, str]] = []
@@ -505,12 +542,14 @@ def _web_login_targets(cfg: Any, source: str | None) -> list[tuple[str, str, str
         ("outlook", cfg.sources.mail),
         ("outlook", cfg.sources.calendar),
         ("slack", cfg.sources.slack),
+        ("teams", cfg.sources.teams_chat),
     ):
         for src in group:
             if source is not None and src.name != source:
                 continue
             profile = src.profile_name(sp_by_name)
-            url = src.client_url if kind == "slack" else src.mailbox_url
+            url = {"slack": "client_url", "teams": "teams_url"}.get(kind, "mailbox_url")
+            url = getattr(src, url)
             if (kind, profile, url) in seen:
                 continue
             seen.add((kind, profile, url))
@@ -523,7 +562,7 @@ def _web_login_extra(kind: str, src: Any) -> dict[str, Any]:
     extra: dict[str, Any] = {"sso_button_text": getattr(src, "sso_button_text", "Sign in with")}
     if kind == "outlook":
         extra["api_base"] = src.api_base
-    else:
+    elif kind == "slack":
         extra["signin_url"] = getattr(src, "signin_url", None)
     return extra
 
@@ -535,13 +574,13 @@ def _web_login_extra(kind: str, src: Any) -> dict[str, Any]:
     "-s",
     type=str,
     default=None,
-    help="Name of one mail, calendar or slack source (default: every web source in the config)",
+    help="Name of one mail, calendar, slack or teams_chat source (default: every web source)",
 )
 @click.option(
     "--force", is_flag=True, help="Open the sign-in window even if the session is still valid"
 )
 def auth_login_web(config: str | None, source: str | None, force: bool) -> None:
-    """Sign in to Outlook / Slack in a visible browser (saved in the browser profile).
+    """Sign in to Outlook / Slack / Teams in a visible browser (saved in the browser profile).
 
     Each selected source is first checked silently; a window opens only for sessions that
     have actually lapsed (use --force to open regardless). Without --source every
@@ -555,7 +594,7 @@ def auth_login_web(config: str | None, source: str | None, force: bool) -> None:
     targets = _web_login_targets(cfg, source)
     if not targets:
         what = f"named '{source}'" if source else "configured"
-        console.print(f"[red]No mail/calendar/slack source {what} in the config.[/red]")
+        console.print(f"[red]No mail/calendar/slack/teams_chat source {what} in the config.[/red]")
         sys.exit(1)
     failed = False
     for kind, profile, url, src, name in targets:
@@ -621,7 +660,12 @@ def auth_login_sharepoint(config: str | None, source: str, headless: bool) -> No
         else:
             web_names = {
                 s.name
-                for group in (cfg.sources.mail, cfg.sources.calendar, cfg.sources.slack)
+                for group in (
+                    cfg.sources.mail,
+                    cfg.sources.calendar,
+                    cfg.sources.slack,
+                    cfg.sources.teams_chat,
+                )
                 for s in group
             }
             if source in web_names:
@@ -765,7 +809,7 @@ def auth_relogin(
 ) -> None:
     """Sign back in wherever a login has lapsed, in one browser window.
 
-    Every browser login (SharePoint, Teams transcripts, email, calendar, Slack) is checked
+    Every browser login (SharePoint, Teams transcripts/chats, email, calendar, Slack) is checked
     silently first. The ones that really need you open as tabs of a single browser window;
     this terminal ticks each one off as you finish it and the browser closes by itself when
     the last is done. Give a source NAME (see workctx sources) for just one; --force opens
@@ -937,8 +981,7 @@ def schedule_cmd(
     console.print(f"Sync schedule: {_schedule_phrase(cfg)}  ({path})")
     if changing:
         console.print(
-            "[yellow]Restart the daemon to apply:[/yellow] workctx install-service "
-            f"--config {path}"
+            f"[yellow]Restart the daemon to apply:[/yellow] workctx install-service --config {path}"
         )
 
 
@@ -953,10 +996,7 @@ def install_service_cmd(config: str | None) -> None:
     config_path = _find_config(config)
     result = install_service(cfg, config_path)
     console.print(f"[green]Service installed: {result}[/green]")
-    console.print(
-        "The daemon will start automatically on login and sync "
-        f"{_schedule_phrase(cfg)}."
-    )
+    console.print(f"The daemon will start automatically on login and sync {_schedule_phrase(cfg)}.")
     console.print("Telegram commands: /sync, /status, /mcp, /help")
 
 

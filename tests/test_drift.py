@@ -10,6 +10,7 @@ from __future__ import annotations
 import errno
 import os
 import shutil
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
@@ -150,6 +151,32 @@ class TestRepairDrift:
         assert db.get_object("s", "2").content_sha256 == "abc"
         db.close()
 
+    def test_history_older_than_the_retention_window_is_not_repairable(self, tmp_path):
+        """A rolling-window source (Slack, mail, calendar) never re-reads days that fell out
+        of its window, so flagging them only made every sync re-read the whole window
+        (Slack: a full 365-day thread crawl, throttled for minutes, on every run)."""
+        db = StateDB(tmp_path / "state.sqlite")
+        cutoff = datetime(2026, 1, 1, tzinfo=UTC)
+        db.upsert_object(obj("old", "old.md", source_updated_at=datetime(2025, 10, 1, tzinfo=UTC)))
+        db.upsert_object(obj("new", "new.md", source_updated_at=datetime(2026, 3, 1, tzinfo=UTC)))
+        db.upsert_object(obj("undated", "undated.md"))  # no date: cannot prove it is old
+        assert drift.repair_drift("s", db, tmp_path, cutoff=cutoff) == 2
+        assert db.get_object("s", "old").last_error is None
+        assert db.get_object("s", "old").content_sha256 == "abc"
+        assert db.get_object("s", "new").last_error == drift.MISSING_OUTPUT_ERROR
+        assert db.get_object("s", "undated").last_error == drift.MISSING_OUTPUT_ERROR
+        db.close()
+
+    def test_rows_flagged_by_an_older_version_are_released_once_out_of_window(self, tmp_path):
+        db = StateDB(tmp_path / "state.sqlite")
+        cutoff = datetime(2026, 1, 1, tzinfo=UTC)
+        db.upsert_object(obj("old", "old.md", source_updated_at=datetime(2025, 10, 1, tzinfo=UTC)))
+        db.mark_for_refetch("s", ["old"])
+        assert db.get_object("s", "old").last_error == drift.MISSING_OUTPUT_ERROR
+        assert drift.repair_drift("s", db, tmp_path, cutoff=cutoff) == 0
+        assert db.get_object("s", "old").last_error is None
+        db.close()
+
 
 # ---------------------------------------------------------------- sync wiring
 
@@ -204,6 +231,14 @@ class TestSyncForcesFullOnlyWhereNeeded:
         run(src)
         assert src.full_args == [False]
         assert db.get_object("s", "1").last_error == drift.MISSING_OUTPUT_ERROR
+
+    def test_missing_files_outside_the_retention_window_do_not_force_full(self, wiring):
+        db, run = wiring
+        db.upsert_object(obj("1", "gone.md", source_updated_at=datetime(2020, 1, 1, tzinfo=UTC)))
+        src = RecordingSource(needs_full=True)
+        src.retention_cutoff = lambda: datetime(2026, 1, 1, tzinfo=UTC)
+        run(src)
+        assert src.full_args == [False]
 
     def test_no_drift_means_no_forced_full(self, wiring):
         _db, run = wiring

@@ -32,7 +32,7 @@ class LoginTask:
     """One login to complete in its own tab."""
 
     name: str
-    kind: str  # "sharepoint" | "outlook" | "slack": for reporting and tests
+    kind: str  # "sharepoint" | "outlook" | "slack" | "teams": for reporting and tests
     url: str
     step: Callable[[Any, Any], Any | None]
     on_success: Callable[[Any], None] | None = None

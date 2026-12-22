@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import time
+
 import httpx
 import pytest
 
@@ -152,4 +154,29 @@ def slack_api(monkeypatch):
     monkeypatch.setattr(sl, "httpx", _httpx_with_client(make_client))
     monkeypatch.setattr(webtokens, "get_slack_session", provider)
     monkeypatch.setattr(sl.time, "sleep", lambda _s: None)
+    return fake
+
+
+@pytest.fixture
+def teams_api(monkeypatch):
+    """A fake Teams chat service plus a session provider (no network/browser)."""
+    from tests.fake_web import TEAMS_HOST, TEAMS_ME, FakeTeams
+    from workctx.auth import webtokens
+    from workctx.sources import teams_chat as tc
+
+    fake = FakeTeams()
+    fake.session_requests = []
+
+    def provider(profile, teams_url, *, force=False, **_kw):
+        fake.session_requests.append(force)
+        return webtokens.TeamsSession(
+            fake.token, f"https://{TEAMS_HOST}", time.time() + 3 * 3600, TEAMS_ME
+        )
+
+    def make_client(**kw):
+        return fake_web._REAL_CLIENT(transport=httpx.MockTransport(fake.handler), **kw)
+
+    monkeypatch.setattr(tc, "httpx", _httpx_with_client(make_client))
+    monkeypatch.setattr(webtokens, "get_teams_session", provider)
+    monkeypatch.setattr(tc.time, "sleep", lambda _s: None)
     return fake

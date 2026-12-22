@@ -177,6 +177,10 @@ def run_doctor(config_path: Path, *, verbose: bool = False) -> bool:
         console.print(f"\n  Slack: {slack.name}")
         _check_slack(config, slack, ok, fail, warn)
 
+    for teams in config.sources.teams_chat:
+        console.print(f"\n  Teams chats: {teams.name}")
+        _check_teams(config, teams, ok, fail, warn)
+
     if config.sources.mcp:
         console.print()
         console.print("[bold]MCP sources[/bold]")
@@ -521,6 +525,28 @@ def _check_outlook(config, src_config, kind: str, ok, fail, warn) -> None:
         fail(f"Outlook session invalid: {e}")
     except Exception as e:
         fail(f"Outlook check failed: {e}")
+    finally:
+        source.close()
+
+
+def _check_teams(config, src_config, ok, fail, warn) -> None:
+    """Test Teams chat: browser session -> chat-service token -> first page of chats."""
+    from workctx.auth.webtokens import WebSessionExpiredError
+    from workctx.sources.teams_chat import TeamsChatAdapter
+
+    sp_by_name = {sp.name: sp for sp in config.sources.sharepoint}
+    source = TeamsChatAdapter(src_config, sharepoint_sources=sp_by_name)
+    ok(f"Browser profile: {src_config.profile_name(sp_by_name)}")
+    try:
+        session = source._session_provider(False)
+        ok(f"Chat service: {session.chat_service}")
+        found = source._client(session).probe()
+        ok(f"Chat list readable ({found} conversation(s) on the first page)")
+        ok(f"Reading the last {src_config.since_days} days of chats")
+    except WebSessionExpiredError as e:
+        fail(f"Teams session invalid: {e}")
+    except Exception as e:
+        fail(f"Teams check failed: {type(e).__name__}: {e}")
     finally:
         source.close()
 

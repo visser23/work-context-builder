@@ -249,3 +249,175 @@ def test_rebuild_from_corpus_resets_the_map(index, tmp_path):
     index.rebuild_from_corpus(tmp_path)
     assert _consistent(index)
     assert [r[0] for r in index.conn.execute("SELECT output_path FROM fts_paths")] == ["x/doc.md"]
+
+
+# ------------------------------------------------------------- query handling for agents
+#
+# What an agent types is not FTS5 syntax: ``HOTE-1570`` used to be read as a column filter
+# and fail, and any query containing "or" inside a word ("workflow") skipped quoting.
+
+
+def _doc2(index, path, title="", body="", key=None, source_type="jira"):
+    index.upsert(
+        output_path=path,
+        title=title,
+        body=body,
+        source_type=source_type,
+        source_name="s",
+        source_key=key,
+        source_url=None,
+        updated_at=None,
+    )
+
+
+def test_an_issue_key_is_found_by_its_key(index):
+    _doc2(index, "jira/HOTE-1570.md", "Salford contractual agreements", "text", key="HOTE-1570")
+    _doc2(index, "jira/HOTE-1571.md", "Something else", "text", key="HOTE-1571")
+    assert [r["output_path"] for r in index.search("HOTE-1570")] == ["jira/HOTE-1570.md"]
+    assert [r["output_path"] for r in index.search("hote-1571")] == ["jira/HOTE-1571.md"]
+
+
+def test_words_containing_operator_letters_are_not_treated_as_operators(index):
+    _doc2(index, "a.md", "Workflow", "the rollout workflow for ordering kits")
+    assert [r["output_path"] for r in index.search("workflow ordering")] == ["a.md"]
+    assert [r["output_path"] for r in index.search("workflow ordering-kits")] == ["a.md"]
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        '"',
+        '"unterminated phrase',
+        "(",
+        ")",
+        "*",
+        "NOT",
+        "AND OR",
+        "a:b",
+        "C++",
+        "-x",
+        "x -",
+        "^",
+        "''",
+    ],
+)
+def test_hostile_or_malformed_queries_never_raise(index, query):
+    _doc2(index, "a.md", "Alpha", "alpha beta")
+    assert isinstance(index.search(query), list)
+
+
+def test_phrase_prefix_and_explicit_operators(index):
+    _doc2(index, "a.md", "A", "home test kit ordering")
+    _doc2(index, "b.md", "B", "test home kit")
+    _doc2(index, "c.md", "C", "prescription service")
+    assert [r["output_path"] for r in index.search('"home test"')] == ["a.md"]
+    assert [r["output_path"] for r in index.search("prescri*")] == ["c.md"]
+    assert {r["output_path"] for r in index.search("kit AND home")} == {"a.md", "b.md"}
+    assert {r["output_path"] for r in index.search("ordering OR prescription")} == {"a.md", "c.md"}
+    assert [r["output_path"] for r in index.search("kit NOT ordering")] == ["b.md"]
+    assert {r["output_path"] for r in index.search("OR kit")} == {"a.md", "b.md"}  # stray operator
+
+
+def test_a_long_question_falls_back_to_any_word(index):
+    _doc2(index, "a.md", "Launch plan", "the DDTX launch checklist")
+    hits = index.search("which chat discussed the DDTX launch last week")
+    assert [r["output_path"] for r in hits] == ["a.md"]
+
+
+def test_all_words_beats_some_words(index):
+    _doc2(index, "both.md", "Both", "supplier onboarding flow")
+    _doc2(index, "one.md", "One", "supplier only")
+    assert [r["output_path"] for r in index.search("supplier onboarding")] == ["both.md"]
+
+
+def test_title_and_key_matches_outrank_body_mentions(index):
+    _doc2(index, "body.md", "Meeting notes", "we talked about migration " * 5)
+    _doc2(index, "title.md", "Migration plan", "short text")
+    _doc2(index, "key.md", "Other", "short text", key="migration")
+    ranked = [r["output_path"] for r in index.search("migration")]
+    assert ranked.index("title.md") < ranked.index("body.md")
+    assert ranked.index("key.md") < ranked.index("body.md")
+
+
+def test_search_can_be_limited_to_one_source_type(index):
+    _doc2(index, "j.md", "Alpha", "shared word", source_type="jira")
+    _doc2(index, "s.md", "Alpha", "shared word", source_type="slack")
+    _doc2(index, "t.md", "Alpha", "shared word", source_type="teams_chat")
+    assert [r["output_path"] for r in index.search("shared", source_type="teams_chat")] == ["t.md"]
+    assert len(index.search("shared")) == 3
+
+
+def test_snippet_is_given_for_a_title_only_match(index):
+    _doc2(index, "a.md", "Zebracrossing", "unrelated body text")
+    (hit,) = index.search("zebracrossing")
+    assert "Zebracrossing" in hit["snippet"] or "zebracrossing" in hit["snippet"].lower()
+
+
+# -------------------------------------------------------------------- index health
+
+
+def test_check_reports_a_consistent_index(index):
+    _doc2(index, "a.md", "A", "x")
+    _doc2(index, "b.md", "B", "y")
+    assert index.check() == {"indexed": 2, "mapped": 2, "unmapped": 0, "dangling": 0}
+    assert index.integrity_ok()
+
+
+def test_check_spots_rows_the_path_map_does_not_know(index):
+    _doc2(index, "a.md", "A", "x")
+    index.conn.execute("DELETE FROM fts_paths")
+    index.conn.commit()
+    assert index.check()["unmapped"] == 1
+
+
+def test_opening_does_not_scan_the_index(tmp_path):
+    """COUNT(*) over an FTS5 table is a full scan (~20 s at 40k documents)."""
+    path = tmp_path / "w.sqlite"
+    SearchIndex(path).close()
+    seen: list[str] = []
+    idx = SearchIndex.__new__(SearchIndex)
+    import sqlite3
+
+    idx.conn = sqlite3.connect(str(path))
+    idx.conn.row_factory = sqlite3.Row
+    idx.conn.set_trace_callback(seen.append)
+    idx._ensure_table()
+    idx._ensure_path_map()
+    assert not [s for s in seen if re.search(r"COUNT\(\*\) FROM fts_index\b(?!_)", s)]
+
+
+def test_prune_missing_drops_only_rows_whose_file_is_gone(index, tmp_path):
+    root = tmp_path / "corpus"
+    root.mkdir()
+    (root / "here.md").write_text("x")
+    _doc2(index, "here.md", "Here", "findme")
+    _doc2(index, "gone.md", "Gone", "findme")
+    assert index.prune_missing(root) == 1
+    assert [r["output_path"] for r in index.search("findme")] == ["here.md"]
+    assert index.prune_missing(root) == 0
+    assert _consistent(index)
+
+
+def test_prune_missing_refuses_when_the_folder_looks_offline(index, tmp_path):
+    root = tmp_path / "corpus"
+    root.mkdir()
+    (root / "d0.md").write_text("x")
+    for i in range(150):
+        _doc2(index, f"d{i}.md", f"D{i}", "findme")
+    # 149 of 150 files "missing": that is an unavailable folder, not a clean-up.
+    assert index.prune_missing(root) == 0
+    assert len(index.search("findme", limit=500)) == 150
+    # A wholly empty folder is treated the same way.
+    (root / "d0.md").unlink()
+    assert index.prune_missing(root) == 0
+
+
+def test_rebuild_skips_tooling_folders(index, tmp_path):
+    root = tmp_path / "corpus"
+    (root / "jira").mkdir(parents=True)
+    (root / ".work" / "node_modules" / "pkg").mkdir(parents=True)
+    (root / "jira" / "a.md").write_text("---\ntitle: A\n---\n\nneedle")
+    (root / ".work" / "node_modules" / "pkg" / "readme.md").write_text("needle")
+    (root / "node_modules").mkdir()
+    (root / "node_modules" / "r.md").write_text("needle")
+    assert index.rebuild_from_corpus(root) == 1

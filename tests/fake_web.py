@@ -9,7 +9,7 @@ from __future__ import annotations
 import json
 from datetime import UTC, datetime, timedelta
 from typing import Any
-from urllib.parse import parse_qs, unquote, urlparse
+from urllib.parse import parse_qs, quote, unquote, urlparse
 
 import httpx
 
@@ -18,6 +18,9 @@ OUTLOOK_HOST = "outlook.example.com"
 OUTLOOK_TOKEN = "outlook-good-token"
 SLACK_TOKEN = "xoxc-test-token"
 SLACK_COOKIE = "d=test-d-cookie"
+TEAMS_HOST = "test.ng.msg.teams.microsoft.com"
+TEAMS_TOKEN = "skype-good-token"
+TEAMS_ME = "8:orgid:00000000-0000-0000-0000-00000000000a"
 
 
 def addr(name: str, address: str) -> dict[str, Any]:
@@ -293,6 +296,113 @@ class FakeSlack:
         ]
         thread.sort(key=lambda m: float(m["ts"]))
         return {"ok": True, "messages": thread}
+
+
+class FakeTeams:
+    """The Teams chat service for one user (``conversations`` / ``messages`` hold raw dicts).
+
+    Only ``GET`` is answered, so a test can assert the source is strictly read-only.
+    ``errors[conversation_id]`` makes that conversation's messages answer with a status.
+    """
+
+    def __init__(self) -> None:
+        self.conversations: list[dict[str, Any]] = []
+        self.messages: dict[str, list[dict[str, Any]]] = {}
+        self.errors: dict[str, int] = {}
+        self.requests: list[httpx.Request] = []
+        self.rate_limit_once = 0
+        self.unauthorised_calls = 0
+        self.conv_page_size = 100
+        self.msg_page_size = 200
+        self.token = TEAMS_TOKEN
+        self.foreign_link = False  # make backward links point at another host
+
+    def message_requests(self) -> list[str]:
+        return [unquote(r.url.path) for r in self.requests if r.url.path.endswith("/messages")]
+
+    def handler(self, request: httpx.Request) -> httpx.Response:
+        self.requests.append(request)
+        if request.method != "GET" or request.url.host != TEAMS_HOST:
+            return httpx.Response(404)
+        if self.unauthorised_calls:
+            self.unauthorised_calls -= 1
+            return httpx.Response(401)
+        if request.headers.get("Authentication") != f"skypetoken={self.token}":
+            return httpx.Response(401)
+        if self.rate_limit_once:
+            self.rate_limit_once -= 1
+            return httpx.Response(429, headers={"Retry-After": "0"})
+        path = unquote(request.url.path)
+        params = dict(request.url.params)
+        if path == "/v1/users/ME/conversations":
+            return httpx.Response(
+                200, json=self._page(self.conversations, params, "conversations", path, 0)
+            )
+        prefix, suffix = "/v1/users/ME/conversations/", "/messages"
+        if path.startswith(prefix) and path.endswith(suffix):
+            cid = path[len(prefix) : -len(suffix)]
+            if cid in self.errors:
+                return httpx.Response(self.errors[cid], json={"errorCode": 209})
+            ordered = sorted(
+                self.messages.get(cid, []), key=lambda m: m["originalarrivaltime"], reverse=True
+            )
+            return httpx.Response(
+                200, json=self._page(ordered, params, "messages", path, self.msg_page_size)
+            )
+        return httpx.Response(404)
+
+    def _page(self, items, params, key, path, size) -> dict[str, Any]:
+        size = size or self.conv_page_size
+        offset = int(params.get("cursor") or 0)
+        meta: dict[str, Any] = {}
+        if offset + size < len(items):
+            host = "evil.example.net" if self.foreign_link else TEAMS_HOST
+            meta["backwardLink"] = f"https://{host}{quote(path)}?cursor={offset + size}"
+        return {key: items[offset : offset + size], "_metadata": meta}
+
+
+def teams_conversation(
+    cid: str, product: str, *, topic: str = "", active: datetime | None = None, **props
+):
+    """A raw conversation entry as the chat list returns it."""
+    when = active or days_ago(0)
+    return {
+        "id": cid,
+        "type": "Thread",
+        "lastUpdatedMessageVersion": int(when.timestamp() * 1000),
+        "threadProperties": {
+            "productThreadType": product,
+            "threadType": {"Meeting": "meeting", "OneToOneChat": "chat"}.get(product, "chat"),
+            **({"topic": topic} if topic else {}),
+            **props,
+        },
+    }
+
+
+def teams_message(
+    mid: str,
+    when: datetime,
+    name: str,
+    mri: str,
+    html: str,
+    *,
+    mtype: str = "RichText/Html",
+    **props: Any,
+) -> dict[str, Any]:
+    """A raw chat-service message (``when`` UTC)."""
+    stamp = when.strftime("%Y-%m-%dT%H:%M:%S.") + f"{when.microsecond:06d}0Z"
+    return {
+        "id": mid,
+        "messagetype": mtype,
+        "contenttype": "Text",
+        "content": html,
+        "imdisplayname": name,
+        "from": f"https://{TEAMS_HOST}/v1/users/ME/contacts/{mri}",
+        "originalarrivaltime": stamp,
+        "composetime": stamp,
+        "version": mid,
+        "properties": props,
+    }
 
 
 def slack_ts(days: int, hour: int, minute: int = 0, seq: int = 1) -> str:

@@ -1,3 +1,3 @@
 """Work Context Mirror — LLM-friendly mirror of work knowledge."""
 
-__version__ = "1.8.3"
+__version__ = "1.9.0"

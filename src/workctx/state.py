@@ -358,6 +358,24 @@ class StateDB:
             self.conn.commit()
         return total
 
+    def clear_missing_flag(self, source_name: str, source_ids: list[str]) -> int:
+        """Drop the "file missing" flag from rows that cannot be rebuilt (outside the window)."""
+        from workctx.drift import MISSING_OUTPUT_ERROR
+
+        total = 0
+        with self._lock:
+            for start in range(0, len(source_ids), 500):
+                chunk = source_ids[start : start + 500]
+                marks = ",".join("?" * len(chunk))
+                cur = self.conn.execute(
+                    "UPDATE source_objects SET last_error = NULL"
+                    f" WHERE source_name = ? AND last_error = ? AND source_id IN ({marks})",
+                    [source_name, MISSING_OUTPUT_ERROR, *chunk],
+                )
+                total += cur.rowcount
+            self.conn.commit()
+        return total
+
     def reset_stub_retries(self) -> int:
         """Make every stub (a document we could not convert) eligible for another attempt."""
         with self._lock:
