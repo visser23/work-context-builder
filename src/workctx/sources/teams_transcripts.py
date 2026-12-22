@@ -197,6 +197,12 @@ class TeamsTranscriptSource(Source):
                     self._team_root: secret_ref,
                     self._my_root: onedrive_secret_ref(secret_ref),
                 }
+                if login_url.lower().startswith(self._my_root.lower()):
+                    # Login is a personal OneDrive: keep its cookies apart from team-site ones.
+                    self._refs = {
+                        self._team_root: f"{secret_ref}-team",
+                        self._my_root: secret_ref,
+                    }
 
     # ------------------------------------------------------------------ Source API
 

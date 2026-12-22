@@ -4,10 +4,16 @@ from __future__ import annotations
 
 import logging
 import os
+import sys
 
 logger = logging.getLogger(__name__)
 
 SERVICE_NAME = "WorkContextMirror"
+
+# Windows Credential Manager caps one entry at 2560 bytes; SharePoint cookies are longer,
+# so long values are split across several entries there.
+_CHUNK_CHARS = 1000
+_CHUNK_MARKER = "__workctx_chunks__:"
 
 
 def get_secret(secret_ref: str) -> str | None:
@@ -26,6 +32,12 @@ def get_secret(secret_ref: str) -> str | None:
         import keyring
 
         value = keyring.get_password(SERVICE_NAME, secret_ref)
+        if value and value.startswith(_CHUNK_MARKER):
+            count = int(value[len(_CHUNK_MARKER) :])
+            parts = [
+                keyring.get_password(SERVICE_NAME, f"{secret_ref}#{i}") for i in range(count)
+            ]
+            value = None if any(p is None for p in parts) else "".join(parts)
         if value:
             return value
     except Exception:
@@ -38,6 +50,11 @@ def set_secret(secret_ref: str, value: str) -> None:
     """Store a secret in the OS credential store."""
     import keyring
 
+    if sys.platform == "win32" and len(value) > _CHUNK_CHARS:
+        parts = [value[i : i + _CHUNK_CHARS] for i in range(0, len(value), _CHUNK_CHARS)]
+        for i, part in enumerate(parts):
+            keyring.set_password(SERVICE_NAME, f"{secret_ref}#{i}", part)
+        value = f"{_CHUNK_MARKER}{len(parts)}"
     keyring.set_password(SERVICE_NAME, secret_ref, value)
     logger.info("Secret stored: %s", secret_ref)
 

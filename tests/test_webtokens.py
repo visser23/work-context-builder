@@ -555,14 +555,58 @@ def test_web_login_step_picks_the_right_step_for_each_kind(monkeypatch):
     seen = {}
     monkeypatch.setattr(wt, "_outlook_step", lambda api_base, state: seen.setdefault("o", api_base))
     monkeypatch.setattr(
-        wt, "_slack_interactive_step", lambda c, s, sso, state: seen.setdefault("i", (c, s))
+        wt, "_slack_interactive_step", lambda c, s, sso, state: (c, s, sso)
     )
     monkeypatch.setattr(wt, "_slack_step", lambda sso, state: seen.setdefault("p", sso))
     assert (
         wt.web_login_step("outlook", "u", api_base="https://api.example/v2")
         == "https://api.example/v2"
     )
-    assert wt.web_login_step("slack", CLIENT, signin_url=SIGNIN) == (CLIENT, SIGNIN)
-    assert wt.web_login_step("slack", CLIENT, sso_button_text="Sign in with X") == "Sign in with X"
+    assert wt.web_login_step("slack", CLIENT, signin_url=SIGNIN) == (CLIENT, SIGNIN, "Sign in with")
+    assert wt.web_login_step("slack", CLIENT, sso_button_text="Sign in with X") == (
+        CLIENT,
+        None,
+        "Sign in with X",
+    )
     with pytest.raises(ValueError):
         wt.web_login_step("carrier-pigeon", "u")
+
+
+# Live failure (Windows install, no signin_url configured): the window used the old step,
+# never left the workspace page after SSO and waited out the whole timeout.
+
+
+def no_signin(monkeypatch, probe=False):
+    monkeypatch.setattr(wt, "probe_slack_session", lambda *a, **k: probe)
+    return wt._slack_interactive_step(CLIENT, None, "Sign in with", {"rejected": False})
+
+
+def test_without_signin_url_a_stale_client_is_left_where_slack_sends_it(monkeypatch):
+    page = NavPage(CLIENT, local_config=config_json(T1=team("T1")))
+    step = no_signin(monkeypatch)
+    assert step(page, Ctx(cookie("stale"))) is None
+    assert page.gotos == []
+
+
+def test_without_signin_url_a_new_login_is_followed_back_to_the_client(monkeypatch):
+    page = NavPage("https://app.slack.com/workspace-signin")
+    step = no_signin(monkeypatch)
+    ctx = Ctx(cookie("stale"))
+    step(page, ctx)
+    page.url = "https://acme.slack.com/"
+    step(page, ctx)
+    assert page.gotos == []  # same old cookie: not a new login yet
+    ctx._c = cookie("fresh")
+    step(page, ctx)
+    step(page, ctx)
+    assert page.gotos == [CLIENT]
+
+
+def test_without_signin_url_a_first_login_on_an_empty_profile_is_followed(monkeypatch):
+    page = NavPage("https://acme.slack.com/")
+    step = no_signin(monkeypatch)
+    ctx = Ctx([])
+    step(page, ctx)
+    ctx._c = cookie("fresh")
+    step(page, ctx)
+    assert page.gotos == [CLIENT]

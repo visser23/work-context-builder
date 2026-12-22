@@ -3,6 +3,28 @@
 All notable changes to this project are documented here. The project follows
 [Semantic Versioning](https://semver.org/).
 
+## [1.8.2]
+
+### Fixed (found on a first Windows 11 install)
+- **Slack sign-in window never noticed the login without `signin_url`.** After single sign-on
+  Slack leaves the window on the workspace's own page, where its tokens are not visible, and
+  the old step only looked at the current page, so `auth relogin` waited out its whole
+  timeout. The interactive step (which follows a new `d` cookie back to the client) is now
+  used with or without `signin_url`.
+- **Calendar source failed outright for windows over five years.** Outlook refuses a
+  `calendarview` range over 1825 days (`past_days: 3650` + `future_days: 365` got HTTP 400).
+  Long windows are now fetched in chunks of up to 1800 days, with events repeated across a
+  chunk boundary listed once.
+- **Windows: `_pid_exists` sent Ctrl+C instead of probing.** `os.kill(pid, 0)` on Windows
+  sends `CTRL_C_EVENT`; it now asks the OS whether the process is alive.
+- **Windows: SharePoint cookies too long for Credential Manager.** Values over 1000
+  characters are stored as several entries (the store caps one at 2560 bytes).
+- **Windows: corpus paths over the 260-character limit.** The total path limit is 235 on
+  Windows, and shortened folder names may now go down to 10 characters (never the
+  source-type and source-name folders) so deep OneDrive trees fit.
+- **Teams transcripts: personal OneDrive login overwrote team-site cookies.** When the reused
+  login is a `-my` host, the team-site cookies get their own secret.
+
 ## [1.8.1]
 
 ### Fixed

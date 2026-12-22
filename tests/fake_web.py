@@ -197,6 +197,9 @@ class FakeOutlook:
         if path == "/me/calendarview":
             start = query["startDateTime"][0].replace("Z", "")
             end = query["endDateTime"][0].replace("Z", "")
+            span = datetime.fromisoformat(end) - datetime.fromisoformat(start)
+            if span.days > 1825:  # what real Outlook answers
+                return httpx.Response(400, json={"error": {"code": "ErrorInvalidRequest"}})
             items = [e for e in self.events.values() if start <= e["Start"]["DateTime"][:19] <= end]
             items.sort(key=lambda e: e["Start"]["DateTime"])
             return self._page(request, items)

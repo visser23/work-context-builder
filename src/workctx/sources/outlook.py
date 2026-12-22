@@ -464,6 +464,10 @@ def _quote_id(message_id: str) -> str:
     return quote(message_id, safe="")
 
 
+_CALENDARVIEW_MAX_SPAN = timedelta(days=1800)
+"""Longest range asked of /me/calendarview in one go (Outlook's limit is 1825 days)."""
+
+
 class CalendarAdapter(_OutlookSource):
     """Outlook calendar events, one Markdown file per event occurrence."""
 
@@ -486,20 +490,33 @@ class CalendarAdapter(_OutlookSource):
     def _events(self, select: str) -> Iterator[dict[str, Any]]:
         client = self._require_client()
         start, end = self._window()
-        params = {
-            "startDateTime": start.strftime("%Y-%m-%dT%H:%M:%SZ"),
-            "endDateTime": end.strftime("%Y-%m-%dT%H:%M:%SZ"),
-            "$orderby": "Start/DateTime",
-            "$top": "50",
-            "$select": select,
-        }
-        for event in client.pages("/me/calendarview", params):
-            if event.get("IsCancelled") and not self.config.include_cancelled:
-                continue
-            title = one_line(event.get("Subject")).lower()
-            if any(fnmatch.fnmatch(title, p.lower()) for p in self.config.exclude_titles):
-                continue
-            yield event
+        seen: set[str] = set()
+        # Outlook refuses a calendarview range over 1825 days, so long windows go in chunks.
+        # An event overlapping a chunk boundary comes back twice; keep the first.
+        while start < end:
+            chunk_end = min(end, start + _CALENDARVIEW_MAX_SPAN)
+            params = {
+                "startDateTime": start.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "endDateTime": chunk_end.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "$orderby": "Start/DateTime",
+                "$top": "50",
+                "$select": select,
+            }
+            for event in client.pages("/me/calendarview", params):
+                event_id = str(event.get("Id") or "")
+                if event_id:
+                    if event_id in seen:
+                        continue
+                    seen.add(event_id)
+                if self._wanted(event):
+                    yield event
+            start = chunk_end
+
+    def _wanted(self, event: dict[str, Any]) -> bool:
+        if event.get("IsCancelled") and not self.config.include_cancelled:
+            return False
+        title = one_line(event.get("Subject")).lower()
+        return not any(fnmatch.fnmatch(title, p.lower()) for p in self.config.exclude_titles)
 
     def discover_changes(
         self,

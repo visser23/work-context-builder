@@ -12,6 +12,7 @@ import logging
 import os
 import posixpath
 import re
+import sys
 import tempfile
 import time
 from collections.abc import Callable
@@ -28,7 +29,7 @@ from workctx.state import StateDB
 
 logger = logging.getLogger(__name__)
 
-MAX_TOTAL_PATH_CHARS = 380
+MAX_TOTAL_PATH_CHARS = 235 if sys.platform == "win32" else 380
 """Maximum total filesystem path length for corpus files.
 
 Cloud storage providers (OneDrive, iCloud, Dropbox) enforce path length
@@ -56,6 +57,10 @@ def safe_join(root: Path, relative_path: str) -> Path:
 
 _MAX_DIR_COMPONENT = 40
 """Maximum characters per directory component before truncation."""
+
+_MIN_DIR_COMPONENT = 10
+"""Shortest a shortened directory component may get. Windows without long paths needs
+less than 15 for deep OneDrive trees to fit; each keeps 5 characters plus a hash."""
 
 
 def clamp_output_path(output_root: Path, relative_path: str) -> str:
@@ -99,10 +104,11 @@ def clamp_output_path(output_root: Path, relative_path: str) -> str:
     root_len = len(str(output_root))
     max_comp = _MAX_DIR_COMPONENT
 
-    while max_comp >= 15:
+    while max_comp >= _MIN_DIR_COMPONENT:
         shortened_dirs = []
-        for d in dir_parts:
-            if len(d) > max_comp:
+        for i, d in enumerate(dir_parts):
+            # The first two levels (source type / source name) are the corpus layout.
+            if len(d) > max_comp and (i >= 2 or max_comp >= 15):
                 d_hash = hashlib.sha256(d.encode()).hexdigest()[:4]
                 shortened_dirs.append(f"{d[: max_comp - 5]}_{d_hash}")
             else:

@@ -590,7 +590,7 @@ def get_slack_session(
 
 def _slack_interactive_step(
     client_url: str,
-    signin_url: str,
+    signin_url: str | None,
     sso_button_text: str,
     state: dict[str, bool],
 ) -> Callable[[Any, Any], SlackSession | None]:
@@ -602,9 +602,12 @@ def _slack_interactive_step(
     to the sign-in page (once); and, when Slack issues a new ``d`` cookie after the user signs
     in, carries the window back to the client so the tokens appear. It never navigates while
     the user is on the identity provider's pages.
+
+    Without ``signin_url`` a stale login is left where Slack sends it ("Find your
+    workspace"); a new login is still recognised by its new ``d`` cookie.
     """
     clicked = {"done": False}
-    nav: dict[str, Any] = {"signin": False, "d": None}
+    nav: dict[str, Any] = {"signin": False, "d": None, "started": False}
 
     def d_cookie(context: Any) -> str | None:
         return next(
@@ -620,6 +623,8 @@ def _slack_interactive_step(
         parsed = urlparse(str(getattr(page, "url", "") or ""))
         host = (parsed.hostname or "").lower()
         d = d_cookie(context)
+        if not nav["started"]:
+            nav["started"], nav["d"] = True, d  # the cookie the window opened with
         stale = False
         if host == "app.slack.com" and "/client/" in parsed.path:
             teams = parse_slack_local_config(
@@ -633,12 +638,12 @@ def _slack_interactive_step(
                 stale = True
         elif host == "app.slack.com" and "signin" in parsed.path:
             stale = True  # Slack bounced a dead login to "Find your workspace"
-        if stale and not nav["signin"]:
+        if stale and signin_url and not nav["signin"]:
             nav["signin"], nav["d"] = True, d
             page.goto(signin_url, wait_until="domcontentloaded")
             return None
         on_workspace_page = host.endswith(".slack.com") and host != "app.slack.com"
-        if on_workspace_page and d and nav["signin"] and d != nav["d"]:
+        if on_workspace_page and d and d != nav["d"]:
             # A fresh login: only the client page exposes its tokens.
             nav["d"] = d
             page.goto(client_url, wait_until="domcontentloaded")
@@ -669,10 +674,9 @@ def web_login_step(
     if kind == "outlook":
         return _outlook_step(api_base, {"rejected": False})
     if kind == "slack":
-        state = {"rejected": False}
-        if signin_url:
-            return _slack_interactive_step(url, signin_url, sso_button_text, state)
-        return _slack_step(sso_button_text, state)
+        # Always the interactive step: after SSO the window sits on the workspace's own
+        # page, where the tokens are never visible, with or without a signin_url.
+        return _slack_interactive_step(url, signin_url, sso_button_text, {"rejected": False})
     raise ValueError(f"unknown login kind: {kind}")
 
 

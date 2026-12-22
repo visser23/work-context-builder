@@ -254,6 +254,27 @@ def test_calendar_paging(outlook, db):
     assert len(CalendarAdapter(cal_cfg()).discover_changes(db, None)) == 5
 
 
+def test_calendar_window_longer_than_outlooks_limit_is_fetched_in_chunks(outlook, db):
+    # Live failure: past_days 3650 + future_days 365 got HTTP 400 ("Maximum number of
+    # days: 1825") and the whole calendar source failed.
+    outlook.add_event("old", "Ancient", days_ago(3000))
+    outlook.add_event("mid", "Middle", days_ago(1000))
+    outlook.add_event("soon", "Upcoming", days_ago(-200))
+    adapter = CalendarAdapter(cal_cfg(past_days=3650, future_days=365))
+    assert {c.source_id for c in adapter.discover_changes(db, None)} == {"old", "mid", "soon"}
+
+
+def test_calendar_chunks_lose_no_events_and_repeat_none(outlook, db, monkeypatch):
+    from workctx.sources import outlook as ol
+
+    monkeypatch.setattr(ol, "_CALENDARVIEW_MAX_SPAN", ol.timedelta(days=10))
+    for i in range(30):
+        outlook.add_event(f"e{i}", f"Event {i}", days_ago(i))
+    changes = CalendarAdapter(cal_cfg(past_days=40, future_days=1)).discover_changes(db, None)
+    ids = [c.source_id for c in changes]
+    assert len(ids) == len(set(ids)) == 30
+
+
 def test_throttling_pauses_every_request_not_just_the_failing_one(outlook, monkeypatch):
     from workctx.sources import outlook as ol
 
