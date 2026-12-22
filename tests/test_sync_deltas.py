@@ -28,7 +28,8 @@ def lines(n: int, tag: str = "x") -> bytes:
 
 def corpus(project) -> set[str]:
     root: Path = project.output_root_path / "sharepoint"
-    return {str(p.relative_to(project.output_root_path)) for p in root.rglob("*") if p.is_file()}
+    out = project.output_root_path
+    return {p.relative_to(out).as_posix() for p in root.rglob("*") if p.is_file()}
 
 
 def db_paths(project) -> set[str]:

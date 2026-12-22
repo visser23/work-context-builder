@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import logging
 import os
+import posixpath
 import re
 import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -14,7 +15,9 @@ from pathlib import Path
 from workctx import drift
 from workctx.config import ProjectConfig
 from workctx.corpus import (
+    _PART_NAME_RE,
     MAX_TOTAL_PATH_CHARS,
+    PART_SUFFIX_RESERVE,
     build_output_path,
     clamp_output_path,
     document_files,
@@ -55,6 +58,7 @@ logger = logging.getLogger(__name__)
 _HEAVY_CONVERSION_LIMIT = 3
 _HEAVY_CONVERSION_SEMAPHORE = threading.Semaphore(_HEAVY_CONVERSION_LIMIT)
 _DB_WRITE_LOCK = threading.Lock()
+_PART_NUMBER_RE = re.compile(r"\.part-(\d{3,})\.[^./]+$")
 
 
 def _migrate_long_paths(db: StateDB, idx: SearchIndex, output_root: Path) -> int:
@@ -72,18 +76,32 @@ def _migrate_long_paths(db: StateDB, idx: SearchIndex, output_root: Path) -> int
 
     for row in rows:
         old_path: str = row["output_path"]
-        full = str(output_root / old_path)
-        if len(full) <= MAX_TOTAL_PATH_CHARS:
+        # Judge a split document by its base path, as the writer does: a stored
+        # ``x.part-001.md`` is meant to be up to PART_SUFFIX_RESERVE longer than ``x.md``.
+        # (Checking the part path itself renamed only part 001, so the document looked
+        # missing, was fetched again at the old path and migrated again, every run.)
+        old_parent, old_name = posixpath.split(old_path)
+        part = _PART_NAME_RE.match(old_name)
+        old_base = (
+            posixpath.join(old_parent, f"{part['stem']}{part['ext']}") if part else old_path
+        )
+        if len(str(output_root / old_base)) <= MAX_TOTAL_PATH_CHARS - PART_SUFFIX_RESERVE:
             continue
 
-        new_path = clamp_output_path(output_root, old_path)
-        old_file = output_root / old_path
-        new_file = output_root / new_path
+        new_base = clamp_output_path(output_root, old_base)
+        new_stem, new_ext = posixpath.splitext(new_base)
 
-        if old_file.exists():
-            new_file.parent.mkdir(parents=True, exist_ok=True)
-            old_file.rename(new_file)
-            logger.info("Migrated: %s → %s", old_path[-80:], new_path[-80:])
+        def renamed(rel: str, new_stem: str = new_stem, new_ext: str = new_ext) -> str:
+            number = _PART_NUMBER_RE.search(posixpath.basename(rel))
+            return f"{new_stem}.part-{number[1]}{new_ext}" if number else f"{new_stem}{new_ext}"
+
+        new_path = renamed(old_path) if part else new_base
+        for rel in document_files(output_root, old_path):
+            target = renamed(rel)
+            (output_root / target).parent.mkdir(parents=True, exist_ok=True)
+            (output_root / rel).rename(output_root / target)
+            idx.remove(rel)
+            logger.info("Migrated: %s → %s", rel[-80:], target[-80:])
 
         idx.remove(old_path)
         db.conn.execute(

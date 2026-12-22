@@ -82,7 +82,7 @@ class SharePointLocalSource(Source):
         seen_ids: set[str] = set()
 
         for file_path in self._walk_files():
-            rel_path = str(file_path.relative_to(self._local_path))
+            rel_path = file_path.relative_to(self._local_path).as_posix()
             source_id = rel_path
             seen_ids.add(source_id)
 
@@ -142,7 +142,7 @@ class SharePointLocalSource(Source):
     def get_current_ids(self) -> set[str]:
         if not self._local_path or not self._local_path.exists():
             return set()
-        return {str(f.relative_to(self._local_path)) for f in self._walk_files()}
+        return {f.relative_to(self._local_path).as_posix() for f in self._walk_files()}
 
     def _walk_files(self) -> list[Path]:
         """Walk the local directory, applying include/exclude filters."""
@@ -152,7 +152,7 @@ class SharePointLocalSource(Source):
         for root, _dirs, filenames in os.walk(self._local_path):
             for fname in filenames:
                 file_path = Path(root) / fname
-                rel = str(file_path.relative_to(self._local_path))
+                rel = file_path.relative_to(self._local_path).as_posix()
 
                 if self._is_excluded(rel):
                     continue

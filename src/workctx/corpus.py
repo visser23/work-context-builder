@@ -63,7 +63,14 @@ _MIN_DIR_COMPONENT = 10
 less than 15 for deep OneDrive trees to fit; each keeps 5 characters plus a hash."""
 
 
-def clamp_output_path(output_root: Path, relative_path: str) -> str:
+PART_SUFFIX_RESERVE = len(".part-000")
+"""Room kept free when clamping a document path: large documents are written as
+``x.part-001.md`` ..., so the base path must still fit once that suffix is added."""
+
+
+def clamp_output_path(
+    output_root: Path, relative_path: str, *, reserve: int = PART_SUFFIX_RESERVE
+) -> str:
     """Shorten *relative_path* if the full path would exceed cloud storage limits.
 
     Cloud storage providers like OneDrive enforce a maximum total path
@@ -72,10 +79,12 @@ def clamp_output_path(output_root: Path, relative_path: str) -> str:
     directory components if needed, and appends a short hash of the
     original path to preserve uniqueness.
 
-    Returns *relative_path* unchanged if within limits.
+    The limit is ``MAX_TOTAL_PATH_CHARS - reserve`` so that the ``.part-NNN`` files of a
+    split document fit too. Returns *relative_path* unchanged if within limits.
     """
+    limit = MAX_TOTAL_PATH_CHARS - reserve
     full_path = str(output_root / relative_path)
-    if len(full_path) <= MAX_TOTAL_PATH_CHARS:
+    if len(full_path) <= limit:
         return relative_path
 
     path_hash = hashlib.sha256(relative_path.encode()).hexdigest()[:8]
@@ -116,7 +125,7 @@ def clamp_output_path(output_root: Path, relative_path: str) -> str:
         dir_path = "/".join(shortened_dirs)
 
         fixed = root_len + 1 + len(dir_path) + 1 + len(hash_suffix) + len(extensions)
-        stem_budget = MAX_TOTAL_PATH_CHARS - fixed
+        stem_budget = limit - fixed
         if stem_budget >= 10:
             break
         max_comp -= 5
@@ -226,7 +235,9 @@ def write_text_atomic(
             # enumerated yet raises EDEADLK too.
             path.parent.mkdir(parents=True, exist_ok=True)
             fd, tmp_path = tempfile.mkstemp(dir=str(path.parent), prefix=".workctx_", suffix=".tmp")
-            with os.fdopen(fd, "w", encoding="utf-8") as f:
+            # newline="\n": text mode on Windows would write CRLF, so the "unchanged?" check
+            # (which reads bytes) saw every generated file as changed, every run.
+            with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
                 f.write(text)
             os.replace(tmp_path, str(path))
             return
@@ -271,6 +282,8 @@ def document_matcher(stored_path: str) -> tuple[str, Callable[[str], bool]]:
     ``x.pdf.part-NNN.md`` part. ``stored_path`` may name any of them. Names are compared
     literally (no globbing: document names contain ``[``/``]``).
     """
+    if sys.platform == "win32":
+        stored_path = stored_path.replace("\\", "/")  # legacy rows written with pathlib
     norm = posixpath.normpath(stored_path)
     parent, name = posixpath.split(norm)
     match = _PART_NAME_RE.match(name)

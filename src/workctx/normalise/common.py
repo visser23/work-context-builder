@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import re
 import unicodedata
-from pathlib import Path
+from pathlib import PurePosixPath
 
 from workctx.models import FrontMatter
 
@@ -49,8 +49,8 @@ def split_large_document(
     total_parts = len(sections)
     parts: list[tuple[FrontMatter, str, str]] = []
 
-    base = Path(base_path)
-    parent = str(base.parent) if base.parent != Path(".") else ""
+    base = PurePosixPath(base_path)  # corpus paths are POSIX on every OS
+    parent = str(base.parent) if base.parent != PurePosixPath(".") else ""
     stem = base.stem if base_path else "document"
     suffix = base.suffix if base_path else ".md"
 

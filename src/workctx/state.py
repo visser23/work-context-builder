@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import sys
 import threading
 from datetime import UTC, datetime
 from pathlib import Path
 
 from workctx.models import SourceObject, SourceType, SyncCheckpoint
 
-CURRENT_SCHEMA_VERSION = 3
+CURRENT_SCHEMA_VERSION = 5
 
 MIGRATIONS: dict[int, list[str]] = {
     1: [
@@ -80,6 +81,35 @@ MIGRATIONS: dict[int, list[str]] = {
         )
         """,
     ],
+    # Windows: local files were keyed by their relative path with backslashes, which the
+    # rest of the code (drift check, clamping) reads as one name, so every run re-fetched
+    # them. Keys and corpus paths are POSIX now; bring existing rows in line.
+    4: [
+        r"""
+        UPDATE OR IGNORE source_objects SET source_id = REPLACE(source_id, '\', '/')
+        WHERE source_type IN ('sharepoint', 'local_folder') AND instr(source_id, '\') > 0
+        """,
+        r"""
+        DELETE FROM source_objects
+        WHERE source_type IN ('sharepoint', 'local_folder') AND instr(source_id, '\') > 0
+        """,
+        r"""
+        UPDATE source_objects SET output_path = REPLACE(output_path, '\', '/')
+        WHERE instr(output_path, '\') > 0
+        """,
+    ]
+    if sys.platform == "win32"
+    else [],
+    # Windows: split documents were stored as "a\\b/x.part-001.md" (parts were built with
+    # pathlib), and the writer then deleted the part it had just written as "stale".
+    5: [
+        r"""
+        UPDATE source_objects SET output_path = REPLACE(output_path, '\', '/')
+        WHERE instr(output_path, '\') > 0
+        """,
+    ]
+    if sys.platform == "win32"
+    else [],
 }
 
 

@@ -230,7 +230,7 @@ class TestSyncForcesFullOnlyWhereNeeded:
 
 
 def md_files(root: Path) -> set[str]:
-    return {str(p.relative_to(root)) for p in (root / "sharepoint").rglob("*.md")}
+    return {p.relative_to(root).as_posix() for p in (root / "sharepoint").rglob("*.md")}
 
 
 class TestEndToEnd:

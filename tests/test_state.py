@@ -1,12 +1,13 @@
 """Tests for SQLite state database."""
 
+import sys
 import threading
 from datetime import UTC, datetime
 
 import pytest
 
 from workctx.models import SourceObject, SourceType, SyncCheckpoint
-from workctx.state import StateDB
+from workctx.state import CURRENT_SCHEMA_VERSION, StateDB
 
 
 @pytest.fixture
@@ -139,7 +140,7 @@ def test_migration_idempotent(tmp_path):
 
     db2 = StateDB(db_path)
     version = db2.conn.execute("SELECT MAX(version) FROM schema_version").fetchone()[0]
-    assert version == 3
+    assert version == CURRENT_SCHEMA_VERSION
     db2.close()
 
 
@@ -264,3 +265,37 @@ def test_concurrent_upserts(db):
     assert db.count_objects("src-a") == 20
     assert db.count_objects("src-b") == 20
     assert db.count_objects("src-c") == 20
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="migrations 4-5 only run on Windows")
+def test_migrations_4_and_5_turn_windows_keys_into_posix_ones(tmp_path):
+    # Live failure (Windows): local files keyed "a\\b.pdf" were never found on disk by the
+    # drift check, so every sync re-fetched every one of them.
+    path = tmp_path / "state.sqlite"
+    db = StateDB(path)
+    rows = [
+        ("enl", "sharepoint", "Folder\\doc.pdf", "sharepoint/enl/Folder\\doc.pdf.md"),
+        ("enl", "sharepoint", "Folder\\twin.pdf", "sharepoint/enl/Folder\\twin.pdf.md"),
+        ("enl", "sharepoint", "Folder/twin.pdf", "sharepoint/enl/Folder/twin.pdf.md"),
+        ("mail", "email", "AAMk\\x", "email/mail/2026/x.md"),
+    ]
+    db.conn.executemany(
+        "INSERT INTO source_objects (source_name, source_type, source_id, output_path) "
+        "VALUES (?, ?, ?, ?)",
+        rows,
+    )
+    db.conn.execute("DELETE FROM schema_version WHERE version >= 4")
+    db.conn.commit()
+    db.close()
+
+    db = StateDB(path)
+    got = {
+        (r["source_name"], r["source_id"]): r["output_path"]
+        for r in db.conn.execute("SELECT * FROM source_objects")
+    }
+    db.close()
+    assert got == {
+        ("enl", "Folder/doc.pdf"): "sharepoint/enl/Folder/doc.pdf.md",
+        ("enl", "Folder/twin.pdf"): "sharepoint/enl/Folder/twin.pdf.md",
+        ("mail", "AAMk\\x"): "email/mail/2026/x.md",  # only local-file keys are paths
+    }

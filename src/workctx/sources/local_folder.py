@@ -162,7 +162,7 @@ class LocalFolderAdapter(Source):
                         continue
 
                     file_path = root_path / fname
-                    rel = str(file_path.relative_to(base_path))
+                    rel = file_path.relative_to(base_path).as_posix()
 
                     if self._is_excluded(rel):
                         continue

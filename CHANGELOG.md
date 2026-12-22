@@ -3,6 +3,28 @@
 All notable changes to this project are documented here. The project follows
 [Semantic Versioning](https://semver.org/).
 
+## [1.8.3]
+
+### Fixed (Windows: every sync re-processed everything)
+- **Local files were keyed with backslashes.** `onedrive_local` SharePoint and local-folder
+  sources used `str(Path)` relative paths, which the drift check and clamping read as one
+  name, so ~2/3 of the files looked missing and were re-fetched every run. Keys are POSIX
+  now; schema migration 4 rewrites existing rows (Windows only).
+- **Split documents deleted themselves.** `split_large_document` built part paths with
+  `pathlib.Path` (backslashes), so the writer's stale-file cleanup did not recognise the part
+  it had just written and removed it. Parts are POSIX now; migration 5 fixes stored rows and
+  `document_matcher` tolerates legacy backslashes on Windows.
+- **Long-path migration looped on split documents.** The clamp fitted the base path, then
+  `.part-001` pushed it over the limit; `_migrate_long_paths` renamed only part 001, the
+  document looked missing, was re-fetched at the old path and migrated again, and any drift
+  forced a full rescan of the local source. The clamp now keeps room for the part suffix
+  (`PART_SUFFIX_RESERVE`) and the migration judges and renames whole documents.
+- **Generated files rewritten every run on Windows.** Text-mode writes produced CRLF, so
+  `write_text_if_changed` never saw identical content and OneDrive re-uploaded INDEX,
+  CLAUDE.md etc. each sync. Corpus files are now always written with `\n`.
+- Windows test fixes: 38 failing tests down to 15 (the rest cover macOS/Linux launchers, the
+  MCP agent bridge and POSIX-only path checks).
+
 ## [1.8.2]
 
 ### Fixed (found on a first Windows 11 install)
