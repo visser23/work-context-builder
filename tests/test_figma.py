@@ -158,3 +158,10 @@ def test_a_missing_token_says_how_to_add_one(tmp_path, monkeypatch):
 def test_output_path():
     path = build_output_path(SourceType.FIGMA, "figma", KEY, title="Brand: Work/2026")
     assert path.startswith("figma/figma/brand") and path.endswith(".md")
+
+
+def test_a_refusal_passes_on_figmas_reason_without_the_token():
+    body = {"status": 403, "err": "Invalid scope for tok"}
+    http = httpx.Client(transport=httpx.MockTransport(lambda _r: httpx.Response(403, json=body)))
+    with pytest.raises(fg.FigmaError, match=r"Figma says: Invalid scope for \*\*\*"):
+        fg.FigmaClient("tok", client=http).meta(KEY)

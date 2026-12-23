@@ -91,6 +91,15 @@ class FigmaClient:
         """The whole document tree (expensive: never retried)."""
         return self._get(f"/files/{key}")
 
+    def _reason(self, resp: httpx.Response) -> str:
+        """Figma's own explanation (such as the missing scope), never the token."""
+        try:
+            text = str(resp.json().get("err") or "")
+        except (ValueError, AttributeError):
+            return ""
+        text = " ".join(text.replace(self._token, "***").split())[:200]
+        return f". Figma says: {text}" if text else ""
+
     def _get(self, path: str) -> dict[str, Any]:
         try:
             resp = self._http.get(f"{API_BASE}{path}", headers={"X-Figma-Token": self._token})
@@ -105,7 +114,7 @@ class FigmaClient:
         if resp.status_code in (401, 403):
             raise FigmaError(
                 "Figma refused the token or access to this file (expired token, missing "
-                "scope, or no permission)"
+                f"scope, or no permission){self._reason(resp)}"
             )
         if resp.status_code == 404:
             raise FigmaError("Figma cannot find this file for your account")
