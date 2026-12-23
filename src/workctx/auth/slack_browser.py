@@ -29,7 +29,7 @@ import httpx
 
 logger = logging.getLogger(__name__)
 
-IDLE_SECONDS = 2.0
+IDLE_SECONDS = 15.0
 """Close the browser after this long with nothing to send."""
 HOLD_SECONDS = 60.0
 """Longest one browser session keeps the profile while requests keep coming."""

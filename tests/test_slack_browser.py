@@ -152,3 +152,37 @@ def test_adapter_uses_the_browser_only_for_bound_sessions(slack_api):
     bound = wt.SlackSession([slack_api.team], "ck", browser_bound=True)
     assert isinstance(adapter._client(slack_api.team, bound)._http, sb.SlackBrowserTransport)
     adapter.close()
+
+
+# -- throttling -----------------------------------------------------------------------
+
+
+def throttled_client(monkeypatch, refusals):
+    from workctx.sources import slack as sl
+
+    waits = []
+    monkeypatch.setattr(sl.time, "sleep", waits.append)
+    left = [refusals]
+
+    def handler(_request):
+        if left[0]:
+            left[0] -= 1
+            return httpx.Response(429, headers={"Retry-After": "10"})
+        return httpx.Response(200, json={"ok": True})
+
+    http = httpx.Client(transport=httpx.MockTransport(handler))
+    return sl.SlackClient(a_session().teams[0], "d=ck", client=http), waits
+
+
+def test_a_long_run_of_throttling_is_waited_out(monkeypatch):
+    client, waits = throttled_client(monkeypatch, refusals=12)
+    assert client.call("conversations.replies") == {"ok": True}
+    assert waits and all(0 < w <= 10 for w in waits)
+
+
+def test_endless_throttling_gives_up_with_a_clear_error(monkeypatch):
+    from workctx.sources import slack as sl
+
+    client, _waits = throttled_client(monkeypatch, refusals=1000)
+    with pytest.raises(sl.SlackApiError, match="retries_exhausted"):
+        client.call("conversations.replies")

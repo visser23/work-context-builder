@@ -11,6 +11,7 @@ Output: one Markdown file per conversation per UTC day,
 
 from __future__ import annotations
 
+import contextlib
 import fnmatch
 import logging
 import re
@@ -48,6 +49,8 @@ logger = logging.getLogger(__name__)
 REQUEST_TIMEOUT = 60.0
 PAGE_LIMIT = 200
 MAX_RETRIES = 5
+# Throttling is Slack asking us to wait, not a failure, so it gets far more patience.
+MAX_THROTTLED_RETRIES = 30
 MAX_RETRY_WAIT_SECONDS = 60.0
 # Slack errors that mean "this credential is no good" (vs. a problem with one channel).
 _AUTH_ERRORS = frozenset(
@@ -95,6 +98,7 @@ class SlackClient:
         self._cookie = cookie_header
         self._http = client or httpx.Client(timeout=REQUEST_TIMEOUT, follow_redirects=False)
         self._owns_http = client is None
+        self._not_before: dict[str, float] = {}  # method -> when it may be called again
 
     def close(self) -> None:
         if self._owns_http:
@@ -103,35 +107,49 @@ class SlackClient:
     def call(self, method: str, **params: str) -> dict[str, Any]:
         """POST a Web API method; raises :class:`SlackApiError` on ``ok: false``."""
         headers = {"Authorization": f"Bearer {self.team.token}", "Cookie": self._cookie}
-        for attempt in range(MAX_RETRIES):
+        failures = throttled = 0
+        while failures < MAX_RETRIES and throttled < MAX_THROTTLED_RETRIES:
+            self._wait_turn(method)
             resp = self._http.post(f"{self._base}/{method}", headers=headers, data=params)
             if resp.status_code == 429:
-                wait = _retry_after(resp, default=2.0 ** (attempt + 1))
-                logger.warning("Slack %s throttled, waiting %.0fs", method, wait)
-                time.sleep(wait)
+                throttled += 1
+                self._back_off(method, _retry_after(resp, default=2.0**throttled))
                 continue
             if resp.status_code in (301, 302, 303, 307, 308, 401, 403):
                 raise SlackAuthError(method, f"http_{resp.status_code}")
-            if resp.status_code >= 500:
-                time.sleep(min(2.0 ** (attempt + 1), 10.0))
+            data: Any = None
+            if resp.status_code < 500:
+                with contextlib.suppress(ValueError):
+                    data = resp.json()
+                    if not isinstance(data, dict):
+                        raise SlackApiError(method, "bad_response")
+            if data is None:
+                failures += 1
+                time.sleep(min(2.0**failures, 10.0))
                 continue
-            try:
-                data = resp.json()
-            except ValueError:
-                time.sleep(min(2.0 ** (attempt + 1), 10.0))
-                continue
-            if not isinstance(data, dict):
-                raise SlackApiError(method, "bad_response")
             if data.get("ok"):
                 return data
             error = str(data.get("error") or "unknown_error")
             if error == "ratelimited":
-                time.sleep(_retry_after(resp, default=2.0 ** (attempt + 1)))
+                throttled += 1
+                self._back_off(method, _retry_after(resp, default=2.0**throttled))
                 continue
             if error in _AUTH_ERRORS:
                 raise SlackAuthError(method, error)
             raise SlackApiError(method, error)
         raise SlackApiError(method, "retries_exhausted")
+
+    def _back_off(self, method: str, wait: float) -> None:
+        """Hold every caller of ``method`` back: Slack limits the method, not the thread."""
+        now = time.monotonic()
+        if self._not_before.get(method, 0.0) <= now:
+            logger.info("Slack %s throttled, waiting %.0fs", method, wait)
+        self._not_before[method] = max(self._not_before.get(method, 0.0), now + wait)
+
+    def _wait_turn(self, method: str) -> None:
+        delay = self._not_before.get(method, 0.0) - time.monotonic()
+        if delay > 0:
+            time.sleep(delay)
 
     def paged(self, method: str, key: str, **params: str) -> list[dict[str, Any]]:
         """Collect every item under ``key`` across cursor pages."""
@@ -558,6 +576,8 @@ class SlackAdapter(Source):
                 except SlackAuthError:
                     raise
                 except SlackApiError as exc:
+                    if exc.error == "retries_exhausted":
+                        raise  # retry the conversation next run; never save it half read
                     logger.debug("Slack/%s: replies for %s failed: %s", self.name, raw["ts"], exc)
                     continue
                 for reply in replies:

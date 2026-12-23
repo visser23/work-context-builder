@@ -11,6 +11,9 @@ All notable changes to this project are documented here. The project follows
   refused with `dbsc_cookie_invalid` (seen on Windows). When that happens, requests are now sent
   by a headless browser on the signed-in profile, which keeps the protection intact. Sessions
   that are not bound work as before.
+- **Heavy Slack throttling dropped thread replies.** After five refusals a thread was skipped
+  and its day saved without it. Throttled calls now pause together and wait much longer; if a
+  thread still cannot be read, the conversation is retried next run.
 - **MCP request files gave a command that failed** when the config lives outside the source
   folder (`uv run --project` had no project there). They now name the installed `workctx`.
 
