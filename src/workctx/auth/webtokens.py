@@ -30,7 +30,7 @@ import threading
 import time
 import urllib.parse
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 from urllib.parse import urlparse
 
@@ -43,6 +43,7 @@ from workctx.auth.sharepoint import (
     relogin_command,
     relogin_hint,
 )
+from workctx.auth.slack_browser import FETCH_JS
 from workctx.browsers import configure_browsers_path, ensure_chromium
 
 logger = logging.getLogger(__name__)
@@ -97,6 +98,8 @@ class SlackSession:
 
     teams: list[SlackTeam]
     d_cookie: str = field(repr=False)
+    browser_bound: bool = False
+    """Slack only accepts this login from the browser itself (see :mod:`.slack_browser`)."""
 
     def cookie_header(self) -> str:
         """``Cookie`` header value (the ``d`` cookie must be URL-encoded)."""
@@ -574,16 +577,24 @@ _SLACK_AUTH_ERRORS = frozenset(
 _SLACK_CLIENT_PHASE_SECONDS = 25.0
 
 
-def probe_slack_session(session: SlackSession) -> bool | None:
+SLACK_BROWSER_BOUND = "browser_bound"
+
+
+def _probe_team(session: SlackSession) -> SlackTeam | None:
+    return next((t for t in session.teams if t.is_enterprise_org), None) or next(
+        iter(session.teams), None
+    )
+
+
+def probe_slack_session(session: SlackSession) -> bool | str | None:
     """Ask Slack (``auth.test``) whether the session's login is still accepted.
 
     ``True`` = accepted, ``False`` = refused (``invalid_auth`` and friends, or a redirect),
-    ``None`` = inconclusive (rate limiting, server error, network, nothing to test).
+    ``None`` = inconclusive (rate limiting, server error, network, nothing to test),
+    :data:`SLACK_BROWSER_BOUND` = Slack will only take this login from the browser.
     Credentials are only ever sent to an ``https://*.slack.com`` workspace and never logged.
     """
-    team = next((t for t in session.teams if t.is_enterprise_org), None) or next(
-        iter(session.teams), None
-    )
+    team = _probe_team(session)
     if team is None:
         return None
     parsed = urlparse(team.url)
@@ -616,7 +627,55 @@ def probe_slack_session(session: SlackSession) -> bool | None:
     if error in _SLACK_AUTH_ERRORS:
         logger.info("Slack rejected the browser-cached login (%s)", error)
         return False
+    if error.startswith("dbsc_"):
+        return SLACK_BROWSER_BOUND
     return None
+
+
+def _probe_slack_in_page(page: Any, session: SlackSession) -> bool | None:
+    """``auth.test`` sent by the signed-in client page itself."""
+    team = _probe_team(session)
+    if team is None or not is_slack_workspace_url(team.url):
+        return None
+    result = page.evaluate(FETCH_JS, [[f"{team.url}/api/auth.test", {"token": team.token}]])[0]
+    if result.get("status") in (301, 302, 303, 307, 308, 401, 403):
+        return False
+    try:
+        data = json.loads(result.get("text") or "")
+    except ValueError:
+        return None
+    if data.get("ok"):
+        return True
+    return False if data.get("error") in _SLACK_AUTH_ERRORS else None
+
+
+def is_slack_workspace_url(url: str) -> bool:
+    parsed = urlparse(url or "")
+    host = (parsed.hostname or "").lower()
+    return parsed.scheme == "https" and host.endswith(".slack.com") and not parsed.username
+
+
+def _has_bound_cookie(context: Any) -> bool:
+    """Has Slack bound this login to the browser? It then adds a short-lived ``dbd`` cookie."""
+    return any(
+        c.get("name") == "dbd" and str(c.get("domain", "")).endswith("slack.com")
+        for c in context.cookies()
+    )
+
+
+def _accept_slack_session(page: Any, context: Any, session: SlackSession) -> SlackSession | None:
+    """The session ready to use, or ``None`` if Slack has finished with it.
+
+    A bound login is only ever used from inside the browser: sending its cookie from
+    anywhere else looks like theft to Slack, which may then sign the user out.
+    """
+    if not _has_bound_cookie(context):
+        verdict = probe_slack_session(session)
+        if verdict != SLACK_BROWSER_BOUND:
+            return None if verdict is False else session
+    if _probe_slack_in_page(page, session) is False:
+        return None
+    return replace(session, browser_bound=True)
 
 
 def _slack_step(
@@ -640,8 +699,9 @@ def _slack_step(
             session = SlackSession(teams, d_cookie)
             # Slack keeps stale tokens in localStorage until the page itself notices they
             # are dead and bounces to sign-in; only a live check tells them from a login.
-            if probe_slack_session(session) is not False:
-                return session
+            accepted = _accept_slack_session(page, context, session)
+            if accepted:
+                return accepted
             state["rejected"] = True
         # Signed out: Slack shows an SSO sign-in page. Press the SSO button once;
         # an existing identity-provider session completes the sign-in silently.
@@ -754,8 +814,9 @@ def _slack_interactive_step(
             )
             if teams and d:
                 session = SlackSession(teams, d)
-                if probe_slack_session(session) is not False:
-                    return session
+                accepted = _accept_slack_session(page, context, session)
+                if accepted:
+                    return accepted
                 state["rejected"] = True
                 stale = True
         elif host == "app.slack.com" and "signin" in parsed.path:

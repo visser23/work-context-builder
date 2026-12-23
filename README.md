@@ -491,6 +491,10 @@ lapsed the browser signs in silently; if a human is needed, run
 only the ones that have lapsed, as tabs of a single browser window that closes itself when you
 have signed in to them all.
 
+Some Slack sign-ins are tied to the browser that made them (Device Bound Session
+Credentials). For those, the Slack requests are sent by that headless browser rather than
+directly, so a Slack sync takes longer. Nothing to configure.
+
 **Prerequisites:** Playwright (`uv sync --extra playwright && uv run playwright
 install chromium`) and a browser profile that is signed in to the app. The
 easiest route is a `mode: browser` SharePoint source (see

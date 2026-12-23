@@ -6,7 +6,7 @@ from datetime import timedelta
 
 from tests.mcp_helpers import answer, doc, make_config, mcp_source
 from workctx.mcp.protocol import RequestStatus, ResultStatus, utcnow
-from workctx.mcp.workspace import McpWorkspace, request_config_hash
+from workctx.mcp.workspace import McpWorkspace, cli_invocation, request_config_hash
 
 
 def ws_for(tmp_path, **kw) -> McpWorkspace:
@@ -274,3 +274,18 @@ class TestStatusAndOverview:
         ws = McpWorkspace(make_config(tmp_path), cfg_path)
         cmd = ws.cli("complete figma ds")
         assert "mcp complete figma ds" in cmd and "--config" in cmd and "workctx.yaml" in cmd
+
+
+class TestCliOutsideAProject:
+    def test_uses_the_installed_script_when_uv_has_no_project(self, tmp_path, monkeypatch):
+        monkeypatch.setattr("shutil.which", lambda name: "uv" if name == "uv" else None)
+        monkeypatch.setattr("workctx.mcp.workspace._installed_workctx", lambda: "/venv/workctx")
+        config = make_config(tmp_path)
+        assert cli_invocation(config, tmp_path / "workctx.yaml") == ["/venv/workctx"]
+
+    def test_keeps_uv_run_inside_a_project(self, tmp_path, monkeypatch):
+        monkeypatch.setattr("shutil.which", lambda name: "uv" if name == "uv" else None)
+        monkeypatch.setattr("workctx.mcp.workspace._installed_workctx", lambda: "/venv/workctx")
+        (tmp_path / "pyproject.toml").write_text("", encoding="utf-8")
+        config = make_config(tmp_path)
+        assert cli_invocation(config, tmp_path / "workctx.yaml")[:2] == ["uv", "run"]

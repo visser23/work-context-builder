@@ -17,6 +17,7 @@ import hashlib
 import json
 import logging
 import shlex
+import shutil
 import subprocess
 import sys
 import threading
@@ -108,6 +109,13 @@ def request_config_hash(src: McpSource, req: McpRequest) -> str:
     return hashlib.sha256(blob).hexdigest()[:12]
 
 
+def _installed_workctx() -> str | None:
+    """The ``workctx`` script installed beside the running interpreter, if any."""
+    name = "workctx.exe" if sys.platform == "win32" else "workctx"
+    candidate = Path(sys.executable).parent / name
+    return str(candidate) if candidate.is_file() else None
+
+
 def cli_invocation(config: ProjectConfig, config_path: Path | None) -> list[str]:
     """Best argv prefix for running ``workctx`` the way this deployment runs it.
 
@@ -115,6 +123,13 @@ def cli_invocation(config: ProjectConfig, config_path: Path | None) -> list[str]
     ``uv run`` otherwise) so an agent can paste the command from a request file.
     """
     if config_path is not None:
+        # ``uv run --project`` only works if the config lives inside a uv project. An
+        # install that keeps its config outside the source folder needs the real script.
+        folder = config_path.resolve().parent
+        if not any((d / "pyproject.toml").is_file() for d in (folder, *folder.parents)):
+            own = _installed_workctx()
+            if own and shutil.which("workctx") is None:
+                return [own]
         try:
             from workctx.scheduler import _build_service_command
 

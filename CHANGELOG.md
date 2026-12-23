@@ -3,6 +3,17 @@
 All notable changes to this project are documented here. The project follows
 [Semantic Versioning](https://semver.org/).
 
+## [1.9.1]
+
+### Fixed
+- **Slack sign-ins that are tied to the browser now work.** Slack has started binding sessions
+  to the browser that signed in (Device Bound Session Credentials), so the copied `d` cookie was
+  refused with `dbsc_cookie_invalid` (seen on Windows). When that happens, requests are now sent
+  by a headless browser on the signed-in profile, which keeps the protection intact. Sessions
+  that are not bound work as before.
+- **MCP request files gave a command that failed** when the config lives outside the source
+  folder (`uv run --project` had no project there). They now name the installed `workctx`.
+
 ## [1.9.0]
 
 ### Added (Teams chats)

@@ -24,6 +24,7 @@ from urllib.parse import urlparse
 import httpx
 
 from workctx.auth import webtokens
+from workctx.auth.slack_browser import SlackBrowserTransport
 from workctx.auth.webtokens import SlackSession, SlackTeam
 from workctx.config import SharePointSource, SlackSource
 from workctx.models import ChangeAction, DiscoveredChange, SourceType, SyncCheckpoint
@@ -198,6 +199,7 @@ class SlackAdapter(Source):
         self._profile = config.profile_name(sharepoint_sources)
         self._session_provider = session_provider or self._default_session
         self._http_client = http_client
+        self._browser_http: SlackBrowserTransport | None = None
         self._clients: dict[str, SlackClient] = {}
         self._users: dict[tuple[str, str], str] = {}
         self._lock = threading.Lock()
@@ -236,7 +238,14 @@ class SlackAdapter(Source):
         with self._lock:
             client = self._clients.get(team.id)
             if client is None:
-                client = SlackClient(team, session.cookie_header(), client=self._http_client)
+                http: Any = self._http_client
+                if session.browser_bound:
+                    if self._browser_http is None:
+                        self._browser_http = SlackBrowserTransport(
+                            self._profile, self.config.client_url
+                        )
+                    http = self._browser_http
+                client = SlackClient(team, session.cookie_header(), client=http)
                 self._clients[team.id] = client
             return client
 
@@ -245,6 +254,9 @@ class SlackAdapter(Source):
             for client in self._clients.values():
                 client.close()
             self._clients.clear()
+            browser = self._browser_http
+        if browser:
+            browser.close()
 
     def _user_name(self, client: SlackClient, user_id: str) -> str:
         key = (client.team.id, user_id)
@@ -285,9 +297,7 @@ class SlackAdapter(Source):
         except SlackAuthError:
             logger.info("Slack/%s: credentials rejected, refreshing the browser session", self.name)
             webtokens.clear_slack_cache()
-            for client in list(self._clients.values()):
-                client.close()
-            self._clients.clear()
+            self.close()
             return self._discover(stored, full=full, force_session=True)
 
     def _window_start(self) -> datetime:
