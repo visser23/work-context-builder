@@ -74,6 +74,7 @@ class Fake:
         self.touched = "2026-01-02T00:00:00Z"
         self.file_status = 200
         self.meta_status = 200
+        self.editor = "figma"
 
     def handler(self, request):
         assert request.url.host == "api.figma.com" and request.method == "GET"
@@ -84,7 +85,14 @@ class Fake:
             if self.meta_status != 200:
                 return httpx.Response(self.meta_status)
             return httpx.Response(
-                200, json={"file": {"name": "Brand", "last_touched_at": self.touched}}
+                200,
+                json={
+                    "file": {
+                        "name": "Brand",
+                        "last_touched_at": self.touched,
+                        "editorType": self.editor,
+                    }
+                },
             )
         if self.file_status == 429:
             return httpx.Response(429, headers={"Retry-After": "400000"})
@@ -187,3 +195,11 @@ def test_a_repeated_label_is_listed_once_in_each_section():
     page = {"type": "CANVAS", "name": "P", "children": [frame("One"), frame("Two")]}
     text = fg.render_file({"document": {"children": [page]}}, name="n", kind="k", changed="")
     assert text.count("- Sign up") == 2
+
+
+def test_a_slides_deck_is_refused_without_spending_a_download(tmp_path, monkeypatch):
+    fake = Fake()
+    fake.editor = "slides"
+    with pytest.raises(RuntimeError, match="export it to PDF"):
+        adapter(tmp_path, monkeypatch, fake).discover_changes(DB(), None)
+    assert fake.downloads() == []

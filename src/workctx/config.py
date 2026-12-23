@@ -441,7 +441,7 @@ def figma_file_key(value: str) -> str:
 
 
 class FigmaSource(BaseModel):
-    """Text of Figma Design, FigJam and Slides files, read over Figma's REST API.
+    """Text of Figma Design and FigJam files, read over Figma's REST API.
 
     Needs a personal access token with ``file_content:read`` and ``file_metadata:read``,
     stored with ``workctx auth set <token_ref>``.

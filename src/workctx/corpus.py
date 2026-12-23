@@ -554,7 +554,7 @@ This corpus mirrors content from the following sources:
     for src in config.sources.teams_chat:
         content += f"- **Teams chats** ({src.name})\n"
     for src in config.sources.figma:
-        content += f"- **Figma** ({src.name}): text of design files, boards and slides\n"
+        content += f"- **Figma** ({src.name}): text of design files and boards\n"
     for src in config.sources.mcp:
         content += (
             f"- **MCP** ({src.name}): read-only copies fetched by an agent "
@@ -582,7 +582,7 @@ provenance (source type, source URL, timestamps, version information).
   organiser, attendees and meeting link
 - `slack/` — one digest per Slack conversation per day
   (`slack/<source>/<workspace>/<conversation>/<YYYY-MM-DD>.md`)
-- `figma/` — the text of each Figma design file, FigJam board and Slides deck
+- `figma/` — the text of each Figma design file and FigJam board
 - `teams_chat/` — one digest per Microsoft Teams chat per day: direct, group, meeting and
   channel chats (`teams_chat/<source>/<direct|group|meeting|channel>/<chat>/<YYYY-MM-DD>.md`)
 - `mcp/` — read-only copies of content from MCP servers (e.g. Figma), fetched by an

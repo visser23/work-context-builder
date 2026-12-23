@@ -627,8 +627,9 @@ The tool automatically skips:
 
 ### Figma (REST API)
 
-Copies the text of Figma Design files, FigJam boards and Slides decks into `figma/`, one
-Markdown file each. No agent is involved.
+Copies the text of Figma Design files and FigJam boards into `figma/`, one Markdown file each.
+No agent is involved. Figma's API can't read Slides decks: export those to PDF and add their
+folder under `local_folders`.
 
 1. In Figma, open **Settings > Security > Personal access tokens** and generate a token with
    the read scopes `file_content:read` and `file_metadata:read`. Tokens expire (90 days at most).

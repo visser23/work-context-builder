@@ -1,4 +1,4 @@
-"""Figma source: the text of Design, FigJam and Slides files, over Figma's REST API.
+"""Figma source: the text of Design and FigJam files, over Figma's REST API.
 
 One Markdown document per configured file. No agent is involved; it needs a Figma
 personal access token (scopes ``file_content:read`` and ``file_metadata:read``) stored
@@ -7,6 +7,8 @@ with ``workctx auth set <token_ref>``.
 Figma meters the calls very differently, and low (View / Collab) seats get very few file
 downloads a month, so each sync asks the cheap ``/meta`` endpoint whether a file changed
 and downloads it only when it did, never more than ``max_downloads_per_month`` times.
+Slides decks cannot be read: the API answers "File type not supported by this endpoint".
+
 Strictly read-only: only ``GET`` is used, and the token only ever goes to
 ``api.figma.com``.
 """
@@ -293,6 +295,11 @@ class FigmaAdapter(Source):
                         and existing.source_version == version
                     ):
                         continue
+                    if str(meta.get("editorType") or "").lower() == "slides":
+                        raise FigmaError(
+                            f"'{meta.get('name') or key}' is a Slides deck, which Figma's API "
+                            "cannot read; export it to PDF instead"
+                        )
                     failure = None if full else self._earlier_failure(key, version)
                     if failure:
                         raise FigmaError(f"{failure} (not retried until the file changes)")
