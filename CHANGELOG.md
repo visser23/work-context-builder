@@ -3,6 +3,15 @@
 All notable changes to this project are documented here. The project follows
 [Semantic Versioning](https://semver.org/).
 
+## [1.10.0]
+
+### Added (Figma without an agent)
+- **New `figma` source**: the text of Figma Design files, FigJam boards and Slides decks as one
+  Markdown document per file, read over Figma's REST API with a personal access token kept in
+  the OS credential store. Each sync asks whether a file changed and only downloads it if so,
+  within `max_downloads_per_month` (View and Collab seats get very few). No agent needed, and it
+  does not use the MCP server's allowance. The `mcp` route is unchanged.
+
 ## [1.9.1]
 
 ### Fixed

@@ -215,6 +215,10 @@ def _source_rows(cfg: Any) -> list[tuple[str, str, str, str]]:
         )
     for lf in src.local_folders:
         rows.append(("local", lf.name, "-", ", ".join(lf.paths)))
+    for fg in src.figma:
+        rows.append(
+            ("figma", fg.name, f"token {fg.token_ref}", f"{len(fg.files)} file(s), REST API")
+        )
     for mcp in src.mcp:
         via = "its own agent" if mcp.agent is None else "headless agent"
         rows.append(

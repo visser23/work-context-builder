@@ -423,6 +423,46 @@ class McpSettings(BaseModel):
         return str(Path(v).expanduser()) if v else v
 
 
+_FIGMA_URL_RE = re.compile(
+    r"^https://(?:www\.)?figma\.com/(?:file|design|board|slides)/([0-9A-Za-z]{10,128})"
+    r"(?:/branch/([0-9A-Za-z]{10,128}))?(?:[/?#].*)?$"
+)
+
+
+def figma_file_key(value: str) -> str:
+    """The file key in a Figma file URL (or ``value`` itself if it already is a key)."""
+    value = value.strip()
+    match = _FIGMA_URL_RE.match(value)
+    if match:
+        return match.group(2) or match.group(1)
+    if re.fullmatch(r"[0-9A-Za-z]{10,128}", value):
+        return value
+    raise ValueError(f"Not a Figma file link or key: {value!r}")
+
+
+class FigmaSource(BaseModel):
+    """Text of Figma Design, FigJam and Slides files, read over Figma's REST API.
+
+    Needs a personal access token with ``file_content:read`` and ``file_metadata:read``,
+    stored with ``workctx auth set <token_ref>``.
+    """
+
+    name: str
+    files: list[str] = Field(min_length=1)
+    """File links copied from the browser, or bare file keys."""
+    token_ref: str = "workctx/figma"
+    max_downloads_per_month: int = Field(default=15, ge=1)
+    """Cap on whole-file downloads in any 30 days. View and Collab seats get about 20 (fewer
+    for files on a Starter plan); Full and Dev seats can set this much higher."""
+
+    @field_validator("files")
+    @classmethod
+    def _figma_links(cls, v: list[str]) -> list[str]:
+        for item in v:
+            figma_file_key(item)
+        return v
+
+
 class SourcesConfig(BaseModel):
     confluence: list[ConfluenceSource] = Field(default_factory=list)
     jira: list[JiraSource] = Field(default_factory=list)
@@ -434,6 +474,7 @@ class SourcesConfig(BaseModel):
     slack: list[SlackSource] = Field(default_factory=list)
     teams_chat: list[TeamsChatSource] = Field(default_factory=list)
     mcp: list[McpSource] = Field(default_factory=list)
+    figma: list[FigmaSource] = Field(default_factory=list)
 
     def all_names(self) -> list[str]:
         """Names of every configured source, across all source types."""
@@ -448,6 +489,7 @@ class SourcesConfig(BaseModel):
             self.slack,
             self.teams_chat,
             self.mcp,
+            self.figma,
         ]
         return [src.name for group in groups for src in group]
 

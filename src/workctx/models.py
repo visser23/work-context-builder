@@ -21,6 +21,7 @@ class SourceType(enum.StrEnum):
     SLACK = "slack"
     TEAMS_CHAT = "teams_chat"
     MCP = "mcp"
+    FIGMA = "figma"
 
 
 class RunStatus(enum.StrEnum):

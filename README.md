@@ -625,6 +625,37 @@ The tool automatically skips:
 - Common junk: `.git`, `node_modules`, `__pycache__`, `.venv`, etc.
 - Files it can't convert (images, video, binaries)
 
+### Figma (REST API)
+
+Copies the text of Figma Design files, FigJam boards and Slides decks into `figma/`, one
+Markdown file each. No agent is involved.
+
+1. In Figma, open **Settings > Security > Personal access tokens** and generate a token with
+   the read scopes `file_content:read` and `file_metadata:read`. Tokens expire (90 days at most).
+2. Store it (you are asked to paste it twice; it goes to the OS credential store):
+
+   ```bash
+   uv run workctx auth set workctx/figma
+   ```
+
+3. Add the files to your config:
+
+   ```yaml
+   sources:
+     figma:
+       - name: figma
+         token_ref: workctx/figma
+         max_downloads_per_month: 15
+         files:
+           - "https://www.figma.com/design/<fileKey>/<name>"
+   ```
+
+4. Run `workctx doctor`, then `workctx sync --source figma`.
+
+View and Collab seats get only a handful of whole-file downloads a month
+([Figma's rate limits](https://developers.figma.com/docs/rest-api/rate-limits/)), so a file is
+downloaded only when it has changed. Only text is copied, not images.
+
 ### MCP Sources (Figma and others)
 
 Some systems are only reachable through a [Model Context Protocol](https://modelcontextprotocol.io/docs/getting-started/intro)

@@ -175,6 +175,13 @@ sources:
   # Full guide: README "MCP sources" and MCP.md.  Print this example with
   #   workctx mcp example
   #
+  # Figma files over the REST API (README: "Figma (REST API)").
+  # figma:
+  #   - name: figma
+  #     token_ref: workctx/figma        # store with: workctx auth set workctx/figma
+  #     max_downloads_per_month: 15     # View/Collab seats get about 20
+  #     files:
+  #       - "https://www.figma.com/design/<fileKey>/<name>"
   # mcp:
   #   - name: "figma"
   #     description: "Design source of truth"

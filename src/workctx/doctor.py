@@ -181,6 +181,10 @@ def run_doctor(config_path: Path, *, verbose: bool = False) -> bool:
         console.print(f"\n  Teams chats: {teams.name}")
         _check_teams(config, teams, ok, fail, warn)
 
+    for figma in config.sources.figma:
+        console.print(f"\n  Figma: {figma.name}")
+        _check_figma(figma, ok, fail, warn)
+
     if config.sources.mcp:
         console.print()
         console.print("[bold]MCP sources[/bold]")
@@ -549,6 +553,28 @@ def _check_teams(config, src_config, ok, fail, warn) -> None:
         fail(f"Teams check failed: {type(e).__name__}: {e}")
     finally:
         source.close()
+
+
+def _check_figma(src_config, ok, fail, warn) -> None:
+    """Token present, and each file visible to it (only the cheap metadata call)."""
+    from workctx.config import figma_file_key
+    from workctx.sources.figma import FigmaClient, FigmaError
+
+    token = get_secret(src_config.token_ref)
+    if not token:
+        fail(f"No Figma token. Run: workctx auth set {src_config.token_ref}")
+        return
+    client = FigmaClient(token)
+    try:
+        for item in src_config.files:
+            key = figma_file_key(item)
+            try:
+                meta = client.meta(key)
+                ok(f"{meta.get('name') or key} ({meta.get('editorType') or 'file'})")
+            except FigmaError as exc:
+                warn(f"{key}: {exc}")
+    finally:
+        client.close()
 
 
 def _check_slack(config, src_config, ok, fail, warn) -> None:

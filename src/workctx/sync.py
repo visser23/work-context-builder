@@ -392,6 +392,7 @@ def _build_sources(config: ProjectConfig) -> list[Source]:
     """Instantiate source adapters from configuration."""
     from workctx.mcp.workspace import McpWorkspace
     from workctx.sources.confluence import ConfluenceAdapter
+    from workctx.sources.figma import FigmaAdapter
     from workctx.sources.jira import JiraAdapter
     from workctx.sources.local_folder import LocalFolderAdapter
     from workctx.sources.mcp import McpAdapter
@@ -453,6 +454,8 @@ def _build_sources(config: ProjectConfig) -> list[Source]:
                 state_dir=config.state_dir,
             )
         )
+    for figma_config in config.sources.figma:
+        sources.append(FigmaAdapter(figma_config, state_dir=config.state_dir))
     if config.sources.mcp:
         mcp_workspace = McpWorkspace(config)
         for mcp_config in config.sources.mcp:

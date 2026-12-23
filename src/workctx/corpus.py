@@ -369,6 +369,11 @@ def build_output_path(
         filename = f"{occurred_on}.md" if is_iso_day else f"undated-{short_id}.md"
         return f"{base}/{folder}/{filename}" if folder else f"{base}/{filename}"
 
+    if source_type == SourceType.FIGMA:
+        slug = slugify(title or "figma-file", max_length=60) or "figma-file"
+        short_id = hashlib.sha1(source_id.encode("utf-8")).hexdigest()[:8]
+        return f"{base}/{slug}-{short_id}.md"
+
     if source_type == SourceType.MCP:
         rel = (relative_source_path or source_id).lstrip("/")
         return f"{base}/{rel}" if rel.lower().endswith(".md") else f"{base}/{rel}.md"
@@ -499,6 +504,11 @@ def generate_index_md(config: ProjectConfig, db: StateDB, output_root: Path) -> 
         lines.append(f"- Conversation-day digests: {db.count_objects(src.name):,}")
         lines.append("")
 
+    for src in config.sources.figma:
+        lines.append(f"### Figma: {src.name}")
+        lines.append(f"- Files: {db.count_objects(src.name):,}")
+        lines.append("")
+
     for src in config.sources.mcp:
         lines.append(f"### MCP: {src.name}")
         lines.append(f"- Server: {src.server.name} (fetched by an agent, read-only copies)")
@@ -543,6 +553,8 @@ This corpus mirrors content from the following sources:
         content += f"- **Slack** ({src.name})\n"
     for src in config.sources.teams_chat:
         content += f"- **Teams chats** ({src.name})\n"
+    for src in config.sources.figma:
+        content += f"- **Figma** ({src.name}): text of design files, boards and slides\n"
     for src in config.sources.mcp:
         content += (
             f"- **MCP** ({src.name}): read-only copies fetched by an agent "
@@ -570,6 +582,7 @@ provenance (source type, source URL, timestamps, version information).
   organiser, attendees and meeting link
 - `slack/` — one digest per Slack conversation per day
   (`slack/<source>/<workspace>/<conversation>/<YYYY-MM-DD>.md`)
+- `figma/` — the text of each Figma design file, FigJam board and Slides deck
 - `teams_chat/` — one digest per Microsoft Teams chat per day: direct, group, meeting and
   channel chats (`teams_chat/<source>/<direct|group|meeting|channel>/<chat>/<YYYY-MM-DD>.md`)
 - `mcp/` — read-only copies of content from MCP servers (e.g. Figma), fetched by an
@@ -746,6 +759,8 @@ def generate_chatgpt_instructions(config: ProjectConfig, output_root: Path) -> N
         sources.append(f"Slack ({src.name})")
     for src in config.sources.teams_chat:
         sources.append(f"Teams chats ({src.name})")
+    for src in config.sources.figma:
+        sources.append(f"Figma ({src.name})")
     for src in config.sources.mcp:
         sources.append(f"{src.server.name} via MCP ({src.name})")
 
@@ -850,6 +865,10 @@ def generate_project_brief(config: ProjectConfig, db: StateDB, output_root: Path
         count = db.count_objects(src.name)
         total += count
         lines.append(f"- **Teams chats** ({src.name}): {count:,} conversation-day digests")
+    for src in config.sources.figma:
+        count = db.count_objects(src.name)
+        total += count
+        lines.append(f"- **Figma** ({src.name}): {count:,} files")
     for src in config.sources.mcp:
         count = db.count_objects(src.name)
         total += count
