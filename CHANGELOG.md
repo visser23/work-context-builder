@@ -9,7 +9,8 @@ All notable changes to this project are documented here. The project follows
 - **New `figma` source**: the text of Figma Design files, FigJam boards and Slides decks as one
   Markdown document per file, read over Figma's REST API with a personal access token kept in
   the OS credential store. Each sync asks whether a file changed and only downloads it if so,
-  within `max_downloads_per_month` (View and Collab seats get very few). No agent needed.
+  within `max_downloads_per_month` (View and Collab seats get very few). A file Figma refuses
+  is not asked for again until it changes or a week passes. No agent needed.
   Figma documents REST limits separately from the MCP server's. The `mcp` route is unchanged.
 
 ## [1.9.1]

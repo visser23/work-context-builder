@@ -37,6 +37,7 @@ TIMEOUT_SECONDS = 300.0
 META_ATTEMPTS = 3
 MAX_RETRY_WAIT_SECONDS = 90.0
 BUDGET_WINDOW = timedelta(days=30)
+FAILED_RETRY_AFTER = timedelta(days=7)
 
 # editorType in API responses -> (name people use, URL path)
 _KINDS = {
@@ -51,6 +52,10 @@ _PASS_THROUGH = frozenset({"SLIDE_GRID", "SLIDE_ROW"})
 
 class FigmaError(RuntimeError):
     """A file could not be read; the message says what to do about it."""
+
+    def __init__(self, message: str, *, status: int | None = None) -> None:
+        super().__init__(message)
+        self.status = status  # Figma's HTTP status, if it answered
 
 
 class FigmaRateLimitedError(FigmaError):
@@ -111,17 +116,20 @@ class FigmaClient:
             except ValueError:
                 wait = 60.0
             raise FigmaRateLimitedError(max(1.0, wait))
-        if resp.status_code in (401, 403):
-            raise FigmaError(
-                "Figma refused the token or access to this file (expired token, missing "
-                f"scope, or no permission){self._reason(resp)}"
-            )
-        if resp.status_code == 404:
-            raise FigmaError("Figma cannot find this file for your account")
-        if resp.status_code == 400:
-            raise FigmaError("Figma refused the request (the file may be too large or unsupported)")
         if resp.status_code != 200:
-            raise FigmaError(f"Figma returned HTTP {resp.status_code}")
+            code = resp.status_code
+            if code in (401, 403):
+                problem = (
+                    "Figma refused the token or access to this file (expired token, missing "
+                    "scope, or no permission)"
+                )
+            elif code == 404:
+                problem = "Figma cannot find this file for your account"
+            elif code == 400:
+                problem = "Figma refused the request (the file may be too large or unsupported)"
+            else:
+                problem = f"Figma returned HTTP {code}"
+            raise FigmaError(f"{problem}{self._reason(resp)}", status=code)
         try:
             data = resp.json()
         except ValueError as exc:
@@ -137,6 +145,7 @@ class _Heading:
     def __init__(self, level: int, title: Any) -> None:
         self.text = f"{'#' * min(level, 6)} {' '.join(str(title).split())}"
         self.written = False
+        self.seen: set[str] = set()  # designs repeat the same labels hundreds of times
 
 
 def _loose_first(children: list[Any]) -> list[dict[str, Any]]:
@@ -160,7 +169,8 @@ def render_file(data: dict[str, Any], *, name: str, kind: str, changed: str) -> 
         if node_type in _HEADED or (top and node_type in _TOP_HEADED):
             path = (*path, _Heading(len(path) + 2, node.get("name") or node_type.title()))
         text = node.get("characters")
-        if isinstance(text, str) and text.strip():
+        if isinstance(text, str) and text.strip() and text.strip() not in path[-1].seen:
+            path[-1].seen.add(text.strip())
             pending = [h for h in path if not h.written]
             for heading in pending:
                 lines.extend(["", heading.text])
@@ -198,7 +208,7 @@ class FigmaAdapter(Source):
         self.config = config
         self._ledger = state_dir / f"figma-{config.name}.json" if state_dir else None
         self._http_client = http_client
-        self._downloads: list[str] = []
+        self._memory: dict[str, Any] = {}  # the ledger when there is no state_dir
 
     @property
     def name(self) -> str:
@@ -216,18 +226,40 @@ class FigmaAdapter(Source):
 
     # -- budget --------------------------------------------------------------------
 
-    def _recent_downloads(self) -> list[str]:
-        stored = list(self._downloads)
+    def _load_ledger(self) -> dict[str, Any]:
+        """Downloads spent and files Figma would not hand over, kept between runs."""
+        data: Any = None
         if self._ledger and self._ledger.exists():
-            with contextlib.suppress(OSError, ValueError, AttributeError):
-                stored = list(json.loads(self._ledger.read_text(encoding="utf-8"))["downloads"])
+            with contextlib.suppress(OSError, ValueError):
+                data = json.loads(self._ledger.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            data = self._memory
         since = (datetime.now(UTC) - BUDGET_WINDOW).isoformat()
-        return [d for d in stored if isinstance(d, str) and d >= since]
+        downloads = data.get("downloads") or []
+        return {
+            "downloads": [d for d in downloads if isinstance(d, str) and d >= since],
+            "failed": dict(data.get("failed") or {}),
+        }
 
-    def _record_download(self) -> None:
-        self._downloads = [*self._recent_downloads(), datetime.now(UTC).isoformat()]
+    def _record_download(self, key: str, version: str, error: str | None = None) -> None:
+        ledger = self._load_ledger()
+        now = datetime.now(UTC).isoformat()
+        ledger["downloads"].append(now)
+        if error:
+            ledger["failed"][key] = {"version": version, "at": now, "error": error}
+        else:
+            ledger["failed"].pop(key, None)
+        self._memory = ledger
         if self._ledger:
-            write_text_atomic(self._ledger, json.dumps({"downloads": self._downloads}))
+            write_text_atomic(self._ledger, json.dumps(ledger))
+
+    def _earlier_failure(self, key: str, version: str) -> str | None:
+        """Why this version of a file failed recently, so it is not paid for again."""
+        entry = self._load_ledger()["failed"].get(key)
+        since = (datetime.now(UTC) - FAILED_RETRY_AFTER).isoformat()
+        if entry and entry.get("version") == version and entry.get("at", "") >= since:
+            return str(entry.get("error") or "the last download failed")
+        return None
 
     # -- discovery -----------------------------------------------------------------
 
@@ -261,9 +293,12 @@ class FigmaAdapter(Source):
                         and existing.source_version == version
                     ):
                         continue
+                    failure = None if full else self._earlier_failure(key, version)
+                    if failure:
+                        raise FigmaError(f"{failure} (not retried until the file changes)")
                     if blocked:
                         raise blocked
-                    if len(self._recent_downloads()) >= self.config.max_downloads_per_month:
+                    if len(self._load_ledger()["downloads"]) >= self.config.max_downloads_per_month:
                         logger.warning(
                             "Figma/%s: %d downloads in the last 30 days, the configured limit; "
                             "'%s' waits",
@@ -277,7 +312,12 @@ class FigmaAdapter(Source):
                     except FigmaRateLimitedError as exc:
                         blocked = exc
                         raise
-                    self._record_download()
+                    except FigmaError as exc:
+                        # Figma answered, so the call was probably counted against us.
+                        if exc.status not in (None, 401, 403):
+                            self._record_download(key, version, str(exc))
+                        raise
+                    self._record_download(key, version)
                     changes.append(self._change(key, meta, data, version, stored))
                 except FigmaError as exc:
                     errors.append(f"{key}: {exc}")

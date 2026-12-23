@@ -654,7 +654,8 @@ Markdown file each. No agent is involved.
 
 View and Collab seats get only a handful of whole-file downloads a month
 ([Figma's rate limits](https://developers.figma.com/docs/rest-api/rate-limits/)), so a file is
-downloaded only when it has changed. Only text is copied, not images.
+downloaded only when it has changed. Only text is copied, not images, and a repeated label
+appears once in each section.
 
 ### MCP Sources (Figma and others)
 

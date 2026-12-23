@@ -165,3 +165,25 @@ def test_a_refusal_passes_on_figmas_reason_without_the_token():
     http = httpx.Client(transport=httpx.MockTransport(lambda _r: httpx.Response(403, json=body)))
     with pytest.raises(fg.FigmaError, match=r"Figma says: Invalid scope for \*\*\*"):
         fg.FigmaClient("tok", client=http).meta(KEY)
+
+
+def test_a_refused_file_is_not_paid_for_again_until_it_changes(tmp_path, monkeypatch, caplog):
+    fake = Fake()
+    fake.file_status = 400
+    for _ in range(2):
+        with pytest.raises(RuntimeError, match="too large or unsupported"):
+            adapter(tmp_path, monkeypatch, fake).discover_changes(DB(), None)
+    assert len(fake.downloads()) == 1
+    fake.touched, fake.file_status = "2026-02-03T00:00:00Z", 200
+    assert len(adapter(tmp_path, monkeypatch, fake).discover_changes(DB(), None)) == 1
+    assert len(fake.downloads()) == 2
+
+
+def test_a_repeated_label_is_listed_once_in_each_section():
+    def frame(name):
+        labels = [{"type": "TEXT", "characters": "Sign up"}] * 3
+        return {"type": "FRAME", "name": name, "children": labels}
+
+    page = {"type": "CANVAS", "name": "P", "children": [frame("One"), frame("Two")]}
+    text = fg.render_file({"document": {"children": [page]}}, name="n", kind="k", changed="")
+    assert text.count("- Sign up") == 2
